@@ -3896,7 +3896,7 @@ final class FoundryTuiModel extends Model {
         GraphNode.planReview => 'Plan Rev',
         GraphNode.build => 'Build',
         GraphNode.verify => 'Verify',
-        GraphNode.codeReview => 'Code Rev',
+        GraphNode.codeReview => 'Review',
         GraphNode.openPr => 'Open PR',
         GraphNode.prReview => 'PR Rev',
         GraphNode.awaitApproval => 'Approval',

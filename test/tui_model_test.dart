@@ -1906,6 +1906,127 @@ void main() {
       expect(extreme, contains(counters));
     });
 
+    test('renders codeReview stage as Review at default, threshold, and fallback widths', () {
+      final run = FactoryRun(
+        runId: 'run-code-review',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/1-first-issue',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt-code-review',
+        startedAt: DateTime(2026, 1, 1),
+        outcome: RunOutcome.running,
+        currentNode: GraphNode.codeReview,
+        nodeStatuses: {
+          GraphNode.issueReview: NodeStatus.passed,
+          GraphNode.plan: NodeStatus.passed,
+          GraphNode.planReview: NodeStatus.passed,
+          GraphNode.build: NodeStatus.passed,
+          GraphNode.verify: NodeStatus.passed,
+          GraphNode.codeReview: NodeStatus.running,
+          GraphNode.openPr: NodeStatus.pending,
+          GraphNode.prReview: NodeStatus.pending,
+          GraphNode.awaitApproval: NodeStatus.pending,
+        },
+      );
+
+      String plainContent(FoundryTuiModel model) => model
+          .copyWith(runDetailRunId: run.runId)
+          .view()
+          .content
+          .split('\n')
+          .map((l) => l.replaceAll(RegExp(r'\x1B\[[0-9;]*m'), ''))
+          .join('\n');
+
+      // No standalone 'Rev' stage label: 'Rev' may only appear as part of
+      // the unchanged 'Plan Rev' / 'PR Rev' abbreviations.
+      void expectNoStandaloneRev(String plain) {
+        final withoutAbbreviations = plain
+            .replaceAll('Plan Rev', '')
+            .replaceAll('PR Rev', '');
+        expect(RegExp(r'\bRev\b').hasMatch(withoutAbbreviations), isFalse);
+        // 'Code Review' (fallback full label) must not trip this: the
+        // standalone 'Code Rev' abbreviation is followed by a boundary.
+        expect(RegExp(r'Code Rev\b').hasMatch(plain), isFalse);
+      }
+
+      void expectGridLabels(String plain) {
+        final lines = plain.split('\n');
+        for (final label in [
+          'Scope',
+          'Plan Rev',
+          'Build',
+          'Verify',
+          'Review',
+          'Open PR',
+          'PR Rev',
+          'Approval',
+        ]) {
+          expect(plain, contains(label));
+        }
+        final gridLines = lines
+            .where((l) =>
+                l.contains('Scope') ||
+                l.contains('Verify') ||
+                l.contains('Approval'))
+            .toList();
+        expect(gridLines, hasLength(3));
+        expect(gridLines[0], contains('Scope'));
+        expect(gridLines[0], contains('Plan'));
+        expect(gridLines[0], contains('Plan Rev'));
+        expect(gridLines[1], contains('Build'));
+        expect(gridLines[1], contains('Verify'));
+        expect(gridLines[1], contains('Review'));
+        expect(gridLines[2], contains('Open PR'));
+        expect(gridLines[2], contains('PR Rev'));
+        expect(gridLines[2], contains('Approval'));
+        for (final line in gridLines) {
+          expect(line, isNot(contains('...')));
+        }
+        expectNoStandaloneRev(plain);
+      }
+
+      // Default width (104): 3-column grid, well above the 46 threshold.
+      final defaultPlain = plainContent(
+        buildModel(history: [run]).copyWith(width: 104, height: 44),
+      );
+      expectGridLabels(defaultPlain);
+
+      // Exactly at the threshold (46): 15-char columns still fit every
+      // label, including 'Review' (shorter than the old 'Code Rev'), so
+      // the existing threshold needs no change.
+      final thresholdPlain = plainContent(
+        buildModel(history: [run]).copyWith(width: 46, height: 44),
+      );
+      expectGridLabels(thresholdPlain);
+
+      // Below the threshold (45): one node per line using full labels, so
+      // codeReview renders as 'Code Review' and 'Review' stays fully visible.
+      final fallbackPlain = plainContent(
+        buildModel(history: [run]).copyWith(width: 45, height: 44),
+      );
+      for (final label in [
+        'Issue Review',
+        'Plan',
+        'Plan Review',
+        'Build',
+        'Verify',
+        'Code Review',
+        'Open PR',
+        'PR Review',
+        'Awaiting Approval',
+      ]) {
+        expect(fallbackPlain, contains(label));
+      }
+      final codeReviewLine =
+          fallbackPlain.split('\n').firstWhere((l) => l.contains('Code Review'));
+      expect(codeReviewLine, isNot(contains('Verify')));
+      expect(codeReviewLine, isNot(contains('Open PR')));
+      expect(codeReviewLine, isNot(contains('...')));
+      expectNoStandaloneRev(fallbackPlain);
+    });
+
     test('scrolls Agent Chat with Up/Down and PgUp/PgDn, clamps, and resets on send or /clear', () {
       final messages = [
         for (var i = 1; i <= 25; i++)
