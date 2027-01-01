@@ -1,0 +1,145 @@
+import '../models/factory_state.dart';
+
+/// Projects raw run history and an optional live run into the deduplicated,
+/// priority-sorted list displayed in the Workstreams pane.
+abstract final class WorkstreamBoard {
+  /// Non-approved runs, deduplicated by `issueNumber` (keeping only the latest
+  /// run per issue, with [activeRun] winning ties or pending placeholders).
+  static List<FactoryRun> project({
+    required List<FactoryRun> historyRuns,
+    FactoryRun? activeRun,
+  }) {
+    final latestByIssue = <int, FactoryRun>{};
+    for (final run in historyRuns) {
+      final existing = latestByIssue[run.issueNumber];
+      if (existing == null || run.startedAt.isAfter(existing.startedAt)) {
+        latestByIssue[run.issueNumber] = run;
+      }
+    }
+    if (activeRun != null) {
+      final existing = latestByIssue[activeRun.issueNumber];
+      if (existing == null ||
+          activeRun.runId == 'pending' ||
+          activeRun.runId == existing.runId ||
+          !activeRun.startedAt.isBefore(existing.startedAt)) {
+        latestByIssue[activeRun.issueNumber] = activeRun;
+      }
+    }
+    return latestByIssue.values
+        .where((run) => run.outcome != RunOutcome.approved)
+        .toList()
+      ..sort((a, b) {
+        final rank = outcomeRank(a.outcome).compareTo(outcomeRank(b.outcome));
+        if (rank != 0) return rank;
+        return b.startedAt.compareTo(a.startedAt);
+      });
+  }
+
+  /// Returns the latest non-approved run for [issueNumber], or `null` if the
+  /// issue has no active/non-terminal run (including approved runs).
+  static FactoryRun? forIssue(
+    int issueNumber, {
+    required List<FactoryRun> historyRuns,
+    FactoryRun? activeRun,
+  }) {
+    final workstreams = project(
+      historyRuns: historyRuns,
+      activeRun: activeRun,
+    );
+    for (final run in workstreams) {
+      if (run.issueNumber == issueNumber) return run;
+    }
+    return null;
+  }
+
+  /// Display priority order for workstream outcomes (lower sorts first).
+  static int outcomeRank(RunOutcome outcome) => switch (outcome) {
+        RunOutcome.running => 0,
+        RunOutcome.queued => 1,
+        RunOutcome.awaitingInput => 2,
+        RunOutcome.awaitingApproval => 3,
+        RunOutcome.changesRequested => 4,
+        RunOutcome.held => 5,
+        RunOutcome.failed => 6,
+        RunOutcome.approved => 7,
+      };
+
+  /// Categorizes stale persisted runs eligible for manual bulk pruning.
+  ///
+  /// Never includes currently [RunOutcome.running] runs.
+  static PrunePlan planPrune({
+    required List<FactoryRun> historyRuns,
+    required Set<int> openIssueNumbers,
+    FactoryRun? activeRun,
+  }) {
+    final latestByIssue = <int, FactoryRun>{};
+    for (final run in historyRuns) {
+      final existing = latestByIssue[run.issueNumber];
+      if (existing == null || run.startedAt.isAfter(existing.startedAt)) {
+        latestByIssue[run.issueNumber] = run;
+      }
+    }
+    if (activeRun != null) {
+      final existing = latestByIssue[activeRun.issueNumber];
+      if (existing == null ||
+          activeRun.runId == 'pending' ||
+          activeRun.runId == existing.runId ||
+          !activeRun.startedAt.isBefore(existing.startedAt)) {
+        latestByIssue[activeRun.issueNumber] = activeRun;
+      }
+    }
+
+    final approved = <FactoryRun>[];
+    final superseded = <FactoryRun>[];
+    final closedIssue = <FactoryRun>[];
+
+    for (final run in historyRuns) {
+      if (run.outcome == RunOutcome.running) continue;
+      if (run.outcome == RunOutcome.approved) {
+        approved.add(run);
+        continue;
+      }
+      final latest = latestByIssue[run.issueNumber];
+      if (latest != null && latest.runId != run.runId) {
+        superseded.add(run);
+        continue;
+      }
+      if (!openIssueNumbers.contains(run.issueNumber)) {
+        closedIssue.add(run);
+      }
+    }
+
+    return PrunePlan(
+      approved: approved,
+      superseded: superseded,
+      closedIssue: closedIssue,
+    );
+  }
+}
+
+/// Breakdown of stale runs eligible for bulk pruning.
+class PrunePlan {
+  const PrunePlan({
+    required this.approved,
+    required this.superseded,
+    required this.closedIssue,
+  });
+
+  final List<FactoryRun> approved;
+  final List<FactoryRun> superseded;
+  final List<FactoryRun> closedIssue;
+
+  List<FactoryRun> get all => [...approved, ...superseded, ...closedIssue];
+  bool get isEmpty => all.isEmpty;
+  int get total => all.length;
+
+  /// Human-readable count summary, e.g. `1 approved, 2 superseded, 1 closed-issue`.
+  String describe() {
+    final parts = <String>[
+      if (approved.isNotEmpty) '${approved.length} approved',
+      if (superseded.isNotEmpty) '${superseded.length} superseded',
+      if (closedIssue.isNotEmpty) '${closedIssue.length} closed-issue',
+    ];
+    return parts.join(', ');
+  }
+}

@@ -1,0 +1,26 @@
+library;
+
+export 'src/cli/foundry_cli.dart';
+export 'src/config/foundry_config.dart';
+export 'src/engine/agent_graph.dart';
+export 'src/engine/agent_role.dart';
+export 'src/engine/factory_chat_agent.dart';
+export 'src/engine/issue_summary_cache.dart';
+export 'src/engine/repo_instructions.dart';
+export 'src/engine/run_store.dart';
+export 'src/git/worktree_manager.dart';
+export 'src/github/github_client.dart';
+export 'src/llm/llm_client.dart';
+export 'src/llm/lm_studio_client.dart';
+export 'src/llm/mock_llm_client.dart';
+export 'src/llm/tool_loop.dart';
+export 'src/models/events.dart';
+export 'src/models/factory_state.dart';
+export 'src/models/issue.dart';
+export 'src/tools/git_policy.dart';
+export 'src/tools/guarded_paths.dart';
+export 'src/tools/workspace_tools.dart';
+export 'src/tui/foundry_tui.dart';
+export 'src/tui/line_editor.dart';
+export 'src/tui/settings_state.dart';
+export 'src/tui/workstream_board.dart';

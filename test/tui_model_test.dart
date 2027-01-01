@@ -1,0 +1,1737 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:dart_tui/dart_tui.dart';
+import 'package:foundry/foundry.dart';
+import 'package:test/test.dart';
+
+void main() {
+  FoundryTuiModel buildModel({
+    List<GitHubIssue>? issues,
+    List<FactoryRun>? history,
+    FactoryRun? activeRun,
+    TuiView activeView = TuiView.issues,
+    bool showClosedRuns = false,
+  }) {
+    final tempDir = Directory.systemTemp.createTempSync('foundry_tui_test_');
+    addTearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+    final github = MockGitHubClient(issues: issues);
+    final engine = AgentGraphEngine(
+      config: const FoundryConfig(),
+      llm: MockLlmClient(),
+      github: github,
+      repoPath: tempDir.path,
+      dryRun: true,
+    );
+    return FoundryTuiModel(
+      engine: engine,
+      github: github,
+      mockMode: true,
+      activeView: activeView,
+      showClosedRuns: showClosedRuns,
+      issues: issues ??
+          const [
+            GitHubIssue(
+              number: 1,
+              title: 'First issue',
+              body: 'Body 1',
+              state: 'OPEN',
+            ),
+            GitHubIssue(
+              number: 2,
+              title: 'Second issue',
+              body: 'Body 2',
+              state: 'OPEN',
+            ),
+          ],
+      historyRuns: history ?? const [],
+      activeRun: activeRun,
+      resolvedRepo: 'example/foundry-demo',
+    );
+  }
+
+  KeyPressMsg charKey(String ch) =>
+      KeyPressMsg(TeaKey(code: KeyCode.rune, text: ch));
+
+  group('FoundryTuiModel', () {
+    test('launches in tabless Issues + right Agent Chat layout with focus switching', () {
+      var model = buildModel();
+      expect(model.activeView, TuiView.issues);
+      expect(model.leftPaneRatio, closeTo(0.67, 0.001));
+      final content = model.view().content;
+      expect(content, contains('ISSUES (2)'));
+      expect(content, isNot(contains('AGENT CHAT')));
+      expect(content, contains('c chat'));
+      expect(content, isNot(contains('1 Chat')));
+      expect(content, isNot(contains('2 Issues')));
+
+      // Open Agent Chat with c to verify it tracks the selected issue.
+      final (opened, _) = model.update(charKey('c'));
+      model = opened as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isTrue);
+      expect(model.view().content, contains('AGENT CHAT · #1'));
+      expect(model.view().content, contains('Agent: Ready'));
+
+      // Tab returns focus to Issues while keeping chat visible.
+      final (toIssues, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = toIssues as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isFalse);
+
+      final (down, _) = model.update(charKey('j'));
+      model = down as FoundryTuiModel;
+      expect(model.selectedIssue?.number, 2);
+      expect(model.view().content, contains('AGENT CHAT · #2'));
+
+      // Tab toggles focus back to Chat when visible.
+      final (toChat, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = toChat as FoundryTuiModel;
+      expect(model.chatFocused, isTrue);
+
+      final (backToIssues, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = backToIssues as FoundryTuiModel;
+      expect(model.chatFocused, isFalse);
+
+      // Narrow terminal flips full-width between Issues and Chat.
+      final narrowIssues = model.copyWith(width: 60).view().content;
+      expect(narrowIssues, contains('ISSUES (2)'));
+      expect(narrowIssues, isNot(contains('AGENT CHAT')));
+      final narrowChat =
+          model.copyWith(width: 60, showChat: true, chatFocused: true).view().content;
+      expect(narrowChat, contains('AGENT CHAT'));
+      expect(narrowChat, isNot(contains('ISSUES (2)')));
+    });
+
+    test('focuses chat, sends message, keeps history on Esc, and supports /clear', () {
+      var model = buildModel();
+      final (focused, _) = model.update(charKey('c'));
+      model = focused as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isTrue);
+
+      final (h, _) = model.update(charKey('h'));
+      model = h as FoundryTuiModel;
+      final (i, _) = model.update(charKey('i'));
+      model = i as FoundryTuiModel;
+      expect(model.chatInput, 'hi');
+
+      final (sent, cmd) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = sent as FoundryTuiModel;
+      expect(model.chatInput, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(model.chatMessages.last.text, 'hi');
+      expect(cmd, isNotNull);
+
+      // Esc cancels generation, unfocuses, and closes chat without clearing history.
+      final (cancelled, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = cancelled as FoundryTuiModel;
+      expect(model.chatBusy, isFalse);
+      expect(model.chatFocused, isFalse);
+      expect(model.showChat, isFalse);
+      expect(model.chatMessages, hasLength(1));
+
+      // Re-opening chat preserves messages and /clear resets them.
+      model = model.copyWith(showChat: true, chatFocused: true, chatInput: '/clear');
+      final (cleared, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = cleared as FoundryTuiModel;
+      expect(model.chatMessages, isEmpty);
+    });
+
+    test('wraps long chat input and preserves conversation across issue switches', () {
+      var model = buildModel().copyWith(
+        chatMessages: const [ChatMessage(sender: 'you', text: 'persistent')],
+      );
+
+      final (opened, _) = model.update(charKey('c'));
+      model = opened as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isTrue);
+      expect(model.chatMessages.single.text, 'persistent');
+      expect(model.view().content, contains('AGENT CHAT · #1'));
+
+      // Long input wraps across lines instead of truncating with ellipses.
+      const longInput =
+          'Can you help break this issue down into smaller testable steps for the factory';
+      model = model.copyWith(chatInput: longInput);
+      final wrappedView = model.view().content;
+      expect(wrappedView, contains('factory▌'));
+      expect(wrappedView, isNot(contains('...▌')));
+
+      // Unfocusing with Tab and switching issues keeps the persistent chat thread visible.
+      final (unfocused, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = unfocused as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isFalse);
+      expect(model.chatMessages.single.text, 'persistent');
+
+      final (nextIssue, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.down)));
+      model = nextIssue as FoundryTuiModel;
+      expect(model.selectedIssue?.number, 2);
+      expect(model.chatMessages.single.text, 'persistent');
+      expect(model.view().content, contains('AGENT CHAT · #2'));
+    });
+
+    test('defaults chat closed, toggles with c, closes on Esc, and guards focus/resize', () {
+      var model = buildModel().copyWith(
+        width: 110,
+        leftPaneRatio: 0.62,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'kept history')],
+        chatInput: 'draft',
+        chatScrollOffset: 2,
+        chatBusy: true,
+      );
+      expect(model.showChat, isFalse);
+      expect(model.chatFocused, isFalse);
+      final initialView = model.view().content;
+      expect(initialView, isNot(contains('AGENT CHAT')));
+      expect(initialView, contains('c chat'));
+
+      // Focus shortcuts (Tab, Alt+]) do nothing while chat is hidden.
+      final (afterTab, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = afterTab as FoundryTuiModel;
+      expect(model.showChat, isFalse);
+      expect(model.chatFocused, isFalse);
+
+      final (afterChord, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.rune, text: ']', modifiers: {KeyMod.alt})),
+      );
+      model = afterChord as FoundryTuiModel;
+      expect(model.showChat, isFalse);
+      expect(model.chatFocused, isFalse);
+
+      // Resizing is a no-op while hidden, preserving leftPaneRatio.
+      final (afterResize, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.left, modifiers: {KeyMod.alt, KeyMod.shift})),
+      );
+      model = afterResize as FoundryTuiModel;
+      expect(model.leftPaneRatio, 0.62);
+
+      // Pressing c opens AND focuses the chat pane with state intact.
+      final (opened, _) = model.update(charKey('c'));
+      model = opened as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isTrue);
+      expect(model.chatMessages.single.text, 'kept history');
+      expect(model.chatInput, 'draft');
+      expect(model.chatBusy, isTrue);
+      expect(model.leftPaneRatio, 0.62);
+      expect(model.view().content, contains('AGENT CHAT'));
+
+      // Unfocusing with Tab leaves chat open so c can hide it while keeping in-flight reply.
+      final (unfocused, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = unfocused as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isFalse);
+      expect(model.view().content, contains('c hide chat'));
+
+      final (hidden, _) = model.update(charKey('c'));
+      model = hidden as FoundryTuiModel;
+      expect(model.showChat, isFalse);
+      expect(model.chatFocused, isFalse);
+      expect(model.chatMessages.single.text, 'kept history');
+      expect(model.chatInput, 'draft');
+      expect(model.chatScrollOffset, 2);
+      expect(model.chatBusy, isTrue);
+
+      // Pressing Esc while focused on a wide terminal deselects AND closes the chat pane.
+      model = model.copyWith(showChat: true, chatFocused: true, chatBusy: false);
+      final (wideEsc, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = wideEsc as FoundryTuiModel;
+      expect(model.chatFocused, isFalse);
+      expect(model.showChat, isFalse);
+      expect(model.view().content, isNot(contains('AGENT CHAT')));
+
+      // Narrow terminal (<72 cols): c opens full-width Chat focused, Esc/Tab returns to Issues and hides chat.
+      model = model.copyWith(width: 60, showChat: true, chatFocused: true, chatBusy: false);
+      final (narrowBack, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = narrowBack as FoundryTuiModel;
+      expect(model.chatFocused, isFalse);
+      expect(model.showChat, isFalse);
+      final narrowIssuesView = model.view().content;
+      expect(narrowIssuesView, contains('ISSUES (2)'));
+      expect(narrowIssuesView, isNot(contains('AGENT CHAT')));
+
+      final (narrowReopen, _) = model.update(charKey('c'));
+      model = narrowReopen as FoundryTuiModel;
+      expect(model.showChat, isTrue);
+      expect(model.chatFocused, isTrue);
+      final narrowChatView = model.view().content;
+      expect(narrowChatView, contains('AGENT CHAT'));
+      expect(narrowChatView, isNot(contains('ISSUES (2)')));
+
+      final (narrowTab, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.tab)));
+      model = narrowTab as FoundryTuiModel;
+      expect(model.chatFocused, isFalse);
+      expect(model.showChat, isFalse);
+    });
+
+    test('renders chat messages, tool calls, and wrapped input flush left', () {
+      final ansi = RegExp(r'\x1b\[[0-9;]*m');
+      final model = buildModel().copyWith(
+        width: 30,
+        height: 24,
+        showChat: true,
+        chatFocused: true,
+        chatMessages: const [
+          ChatMessage(
+            sender: 'you',
+            text: 'please check the failing test output closely',
+          ),
+          ChatMessage(
+            sender: 'tool',
+            text: 'read_file lib/src/tui/foundry_tui.dart',
+          ),
+          ChatMessage(
+            sender: 'agent',
+            text: 'found the issue in the layout helper function',
+          ),
+        ],
+        chatInput: 'alpha beta gamma delta epsilon zeta',
+      );
+
+      final lines = model
+          .view()
+          .content
+          .replaceAll(ansi, '')
+          .split('\n')
+          .map((l) => l.trimRight())
+          .toList();
+
+      final youIdx = lines.indexOf('You:');
+      expect(youIdx, greaterThanOrEqualTo(0));
+      expect(lines[youIdx + 1], 'please check the failing test');
+      expect(lines[youIdx + 2], 'output closely');
+
+      final toolIdx = lines.indexWhere((l) => l.startsWith('⚙ '));
+      expect(toolIdx, greaterThanOrEqualTo(0));
+      expect(lines[toolIdx], startsWith('⚙ read_file'));
+      expect(lines[toolIdx + 1].startsWith(' '), isFalse);
+
+      final agentIdx = lines.indexOf('Agent:');
+      expect(agentIdx, greaterThanOrEqualTo(0));
+      expect(lines[agentIdx + 1], 'found the issue in the layout');
+      expect(lines[agentIdx + 2], 'helper function');
+
+      final inputIdx = lines.indexWhere((l) => l.startsWith('> '));
+      expect(inputIdx, greaterThanOrEqualTo(0));
+      expect(lines[inputIdx + 1].startsWith(' '), isFalse);
+      expect(lines.any((l) => l.contains('zeta▌')), isTrue);
+    });
+
+    test('supports manual create, edit, close, and confirmed delete flows', () {
+      var model = buildModel(activeView: TuiView.issues);
+
+      // Create: n -> title -> enter -> body -> enter
+      final (newTitle, _) = model.update(charKey('n'));
+      model = newTitle as FoundryTuiModel;
+      expect(model.issueFormMode, IssueFormMode.createTitle);
+      final (t1, _) = model.update(charKey('A'));
+      model = t1 as FoundryTuiModel;
+      final (newBody, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = newBody as FoundryTuiModel;
+      expect(model.issueFormMode, IssueFormMode.createBody);
+      final (created, createCmd) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = created as FoundryTuiModel;
+      expect(model.issueFormMode, IssueFormMode.none);
+      expect(createCmd, isNotNull);
+
+      // Edit: e -> prefilled title
+      model = model.copyWith(isBusy: false);
+      final (editTitle, _) = model.update(charKey('e'));
+      model = editTitle as FoundryTuiModel;
+      expect(model.issueFormMode, IssueFormMode.editTitle);
+      expect(model.formBuffer, 'First issue');
+      final (escEdit, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = escEdit as FoundryTuiModel;
+      expect(model.issueFormMode, IssueFormMode.none);
+
+      // Close: d
+      final (closing, closeCmd) = model.update(charKey('d'));
+      model = closing as FoundryTuiModel;
+      expect(model.statusLine, contains('Closing #1'));
+      expect(closeCmd, isNotNull);
+
+      // Delete: D -> confirm -> y
+      model = model.copyWith(isBusy: false);
+      final (confirm, _) = model.update(charKey('D'));
+      model = confirm as FoundryTuiModel;
+      expect(model.issueFormMode, IssueFormMode.confirmDelete);
+      final (deleting, delCmd) = model.update(charKey('y'));
+      model = deleting as FoundryTuiModel;
+      expect(model.statusLine, contains('Deleting #1'));
+      expect(delCmd, isNotNull);
+    });
+
+    test('scrolls logs with [ and ]', () {
+      var model = buildModel().copyWith(activeView: TuiView.issues);
+      final (up, _) = model.update(charKey('['));
+      model = up as FoundryTuiModel;
+      expect(model.logScrollOffset, 4);
+
+      final (down, _) = model.update(charKey(']'));
+      model = down as FoundryTuiModel;
+      expect(model.logScrollOffset, 0);
+    });
+
+    test('plans and confirms bulk prune with P on Chat view', () {
+      final approved = FactoryRun(
+        runId: 'issue-1-approved',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/issue-1-approved',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt1',
+        startedAt: DateTime(2026, 12, 31, 9),
+        outcome: RunOutcome.approved,
+      );
+      final superseded = FactoryRun(
+        runId: 'issue-2-old',
+        repo: 'example/foundry-demo',
+        issueNumber: 2,
+        issueTitle: 'Second issue',
+        branch: 'foundry/issue-2-old',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt2a',
+        startedAt: DateTime(2026, 12, 31, 10),
+        outcome: RunOutcome.failed,
+      );
+      final current = FactoryRun(
+        runId: 'issue-2-new',
+        repo: 'example/foundry-demo',
+        issueNumber: 2,
+        issueTitle: 'Second issue',
+        branch: 'foundry/issue-2-new',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt2b',
+        startedAt: DateTime(2026, 12, 31, 11),
+        outcome: RunOutcome.awaitingApproval,
+      );
+      final closedIssue = FactoryRun(
+        runId: 'issue-999-failed',
+        repo: 'example/foundry-demo',
+        issueNumber: 999,
+        issueTitle: 'Closed issue',
+        branch: 'foundry/issue-999',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt999',
+        startedAt: DateTime(2026, 12, 31, 12),
+        outcome: RunOutcome.failed,
+      );
+      final running = FactoryRun(
+        runId: 'issue-3-running',
+        repo: 'example/foundry-demo',
+        issueNumber: 3,
+        issueTitle: 'Running issue',
+        branch: 'foundry/issue-3',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt3',
+        startedAt: DateTime(2026, 12, 31, 13),
+        outcome: RunOutcome.running,
+      );
+
+      var model = buildModel(
+        history: [approved, superseded, current, closedIssue, running],
+      );
+      final (prompted, promptCmd) = model.update(charKey('P'));
+      model = prompted as FoundryTuiModel;
+      expect(promptCmd, isNull);
+      expect(model.pendingPrunePlan, isNotNull);
+      expect(model.pendingPrunePlan!.approved, hasLength(1));
+      expect(model.pendingPrunePlan!.superseded, hasLength(1));
+      expect(model.pendingPrunePlan!.closedIssue, hasLength(1));
+      expect(
+        model.statusLine,
+        contains('1 approved, 1 superseded, 1 closed-issue'),
+      );
+
+      // Cancel clears the pending plan without running any command.
+      final (cancelled, cancelCmd) = model.update(charKey('n'));
+      model = cancelled as FoundryTuiModel;
+      expect(model.pendingPrunePlan, isNull);
+      expect(cancelCmd, isNull);
+
+      // Confirm dispatches the prune command.
+      final (rePrompted, _) = model.update(charKey('P'));
+      model = rePrompted as FoundryTuiModel;
+      final (confirmed, pruneCmd) = model.update(charKey('y'));
+      model = confirmed as FoundryTuiModel;
+      expect(model.pendingPrunePlan, isNull);
+      expect(model.isBusy, isTrue);
+      expect(pruneCmd, isNotNull);
+
+      // When only active runs exist, P reports nothing to prune.
+      var cleanModel = buildModel(history: [current, running]);
+      final (noop, noopCmd) = cleanModel.update(charKey('P'));
+      cleanModel = noop as FoundryTuiModel;
+      expect(cleanModel.pendingPrunePlan, isNull);
+      expect(noopCmd, isNull);
+      expect(cleanModel.statusLine, contains('No stale runs'));
+    });
+
+    test('approves, merges, and renders an awaitingApproval run', () {
+      final run = FactoryRun(
+        runId: 'issue-1-run',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/issue-1-run',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt',
+        startedAt: DateTime(2026, 12, 31),
+        outcome: RunOutcome.awaitingApproval,
+        prs: const [
+          PrRecord(
+            number: 42,
+            title: 'First issue (#1)',
+            url: 'https://github.com/example/foundry-demo/pull/42',
+            headBranch: 'foundry/issue-1-run',
+            baseBranch: 'main',
+          ),
+        ],
+      );
+      var model = buildModel(activeRun: run, activeView: TuiView.issues);
+      final content = model.view().content;
+      expect(content, contains('⏸ 1 awaiting'));
+      expect(content, contains('#42'));
+      expect(content, contains('[m] Approve & Merge'));
+
+      final (merging, mergeCmd) = model.update(charKey('m'));
+      final busy = merging as FoundryTuiModel;
+      expect(busy.isBusy, isTrue);
+      expect(mergeCmd, isNotNull);
+
+      final (approved, approveCmd) = model.update(charKey('a'));
+      model = approved as FoundryTuiModel;
+      expect(run.outcome, RunOutcome.approved);
+      expect(
+        run.nodeStatuses[GraphNode.awaitApproval],
+        NodeStatus.passed,
+      );
+      expect(model.activeRun, isNull);
+      expect(model.awaitingApprovalCount, 0);
+      expect(approveCmd, isNotNull);
+    });
+
+    test('resizes panes with alt+shift+left and alt+shift+right', () {
+      var model = buildModel(activeView: TuiView.issues).copyWith(showChat: true);
+      final initial = model.leftPaneRatio;
+
+      final (wider, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.right, modifiers: {KeyMod.alt, KeyMod.shift})),
+      );
+      model = wider as FoundryTuiModel;
+      expect(model.leftPaneRatio, greaterThan(initial));
+
+      final (narrower, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.left, modifiers: {KeyMod.alt, KeyMod.shift})),
+      );
+      model = narrower as FoundryTuiModel;
+      expect(model.leftPaneRatio, closeTo(initial, 0.001));
+    });
+
+    test('toggles help pane with ? and keeps compact footer height', () {
+      var model = buildModel();
+      final lines = model.view().content.split('\n');
+      expect(lines.length, model.height);
+
+      final (opened, _) = model.update(charKey('?'));
+      model = opened as FoundryTuiModel;
+      expect(model.showHelp, isTrue);
+      expect(model.view().content, contains('KEYBINDINGS'));
+
+      final (closed, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = closed as FoundryTuiModel;
+      expect(model.showHelp, isFalse);
+    });
+
+    test('renders, orders, selects, and opens active workstream cards', () {
+      final running = FactoryRun(
+        runId: 'run-running',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42',
+        startedAt: DateTime(2026, 12, 31, 10),
+        outcome: RunOutcome.running,
+        currentNode: GraphNode.build,
+        buildLoops: 2,
+        nodeStatuses: {
+          GraphNode.issueReview: NodeStatus.passed,
+          GraphNode.plan: NodeStatus.passed,
+          GraphNode.planReview: NodeStatus.passed,
+          GraphNode.build: NodeStatus.running,
+        },
+        logs: ['[10:02:01] Edit lib/src/client.dart'],
+      );
+      final awaiting = FactoryRun(
+        runId: 'run-awaiting',
+        repo: 'example/foundry-demo',
+        issueNumber: 38,
+        issueTitle: 'Fix date parsing',
+        branch: 'foundry/issue-38',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt38',
+        startedAt: DateTime(2026, 12, 31, 11),
+        outcome: RunOutcome.awaitingApproval,
+        prs: const [
+          PrRecord(
+            number: 19,
+            title: 'Fix date parsing',
+            url: 'https://github.com/example/foundry-demo/pull/19',
+            headBranch: 'foundry/issue-38',
+            baseBranch: 'main',
+          ),
+        ],
+      );
+      final failed = FactoryRun(
+        runId: 'run-failed',
+        repo: 'example/foundry-demo',
+        issueNumber: 12,
+        issueTitle: 'Broken migration',
+        branch: 'foundry/issue-12',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt12',
+        startedAt: DateTime(2026, 12, 31, 12),
+        outcome: RunOutcome.failed,
+        reason: 'Tests failed twice',
+      );
+      final approved = FactoryRun(
+        runId: 'run-approved',
+        repo: 'example/foundry-demo',
+        issueNumber: 7,
+        issueTitle: 'Already shipped',
+        branch: 'foundry/issue-7',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt7',
+        startedAt: DateTime(2026, 12, 31, 13),
+        outcome: RunOutcome.approved,
+      );
+
+      var model = buildModel(history: [approved, failed, awaiting, running]);
+      final ws = model.activeWorkstreams;
+      expect(ws.map((r) => r.runId).toList(), [
+        'run-running',
+        'run-awaiting',
+        'run-failed',
+      ]);
+
+      // Hidden by default in Issues list; toggle open with w.
+      expect(model.showClosedRuns, isFalse);
+      expect(model.view().content, isNot(contains('OTHER RUNS')));
+      final (toggled, _) = model.update(charKey('w'));
+      model = toggled as FoundryTuiModel;
+      expect(model.showClosedRuns, isTrue);
+
+      final content = model.view().content;
+      expect(content, contains('OTHER RUNS (3)'));
+      expect(content, contains('#42 Add retry logic'));
+      expect(content, contains('#38 Fix date parsing'));
+      expect(content, isNot(contains('#7 Already shipped')));
+
+      // Select awaiting run.
+      final (down, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.down)));
+      model = down as FoundryTuiModel;
+      expect(model.selectedClosedRun?.runId, 'run-awaiting');
+
+      // Select failed run -> Run pane displays failure reason.
+      final (downFailed, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.down)));
+      model = downFailed as FoundryTuiModel;
+      expect(model.selectedClosedRun?.runId, 'run-failed');
+      expect(model.view().content, contains('Tests failed twice'));
+
+      // Select running -> d refuses to clean while running.
+      model = model.copyWith(isBusy: false, closedRunIndex: 0);
+      final (cleanBlocked, blockedCmd) = model.update(charKey('d'));
+      model = cleanBlocked as FoundryTuiModel;
+      expect(model.statusLine, contains('while running'));
+      expect(blockedCmd, isNull);
+
+      // Select failed run -> d cleans it, r retries it.
+      model = model.copyWith(closedRunIndex: 2);
+      final (cleaning, cleanCmd) = model.update(charKey('d'));
+      model = cleaning as FoundryTuiModel;
+      expect(model.statusLine, contains('Cleaning worktree'));
+      expect(cleanCmd, isNotNull);
+
+      final failedIdx =
+          model.closedRuns.indexWhere((r) => r.issueNumber == 12);
+      model = model.copyWith(isBusy: false, closedRunIndex: failedIdx);
+      final (retrying, retryCmd) = model.update(charKey('r'));
+      model = retrying as FoundryTuiModel;
+      expect(model.isBusy, isTrue);
+      expect(retryCmd, isNotNull);
+
+      // Select awaiting run -> x requests changes.
+      final awaitingIdx =
+          model.closedRuns.indexWhere((r) => r.runId == 'run-awaiting');
+      model = model.copyWith(
+        isBusy: false,
+        closedRunIndex: awaitingIdx,
+      );
+      final (rejected, _) = model.update(charKey('x'));
+      model = rejected as FoundryTuiModel;
+      expect(awaiting.outcome, RunOutcome.changesRequested);
+
+      // Release the earlier #12 retry slot so cancelling #42 leaves 0 active runs.
+      for (final id in model.scheduler.activeRunIds.toList()) {
+        model.scheduler.markFinished(id);
+      }
+
+      // Select running -> x cancels token and stops run.
+      final token = RunCancelToken();
+      model = model.copyWith(
+        isBusy: true,
+        activeRun: running,
+        activeRunCancelToken: token,
+        closedRunIndex: 0,
+      );
+      final (stopped, _) = model.update(charKey('x'));
+      model = stopped as FoundryTuiModel;
+      expect(token.isCancelled, isTrue);
+      expect(model.isBusy, isFalse);
+      expect(running.outcome, RunOutcome.held);
+      expect(running.reason, 'cancelled-by-user');
+
+      // Esc returns to open Issues.
+      final (back, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = back as FoundryTuiModel;
+      expect(model.showClosedRuns, isFalse);
+    });
+
+    test('deduplicates workstreams by issueNumber keeping the latest run', () {
+      final oldFailed = FactoryRun(
+        runId: 'issue-42-old',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42-old',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42-old',
+        startedAt: DateTime(2026, 12, 31, 10),
+        outcome: RunOutcome.failed,
+        reason: 'TimeoutException',
+      );
+      final newRetry = FactoryRun(
+        runId: 'issue-42-new',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42-new',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42-new',
+        startedAt: DateTime(2026, 12, 31, 11),
+        outcome: RunOutcome.running,
+      );
+      final model = buildModel(history: [oldFailed], activeRun: newRetry);
+      expect(model.activeWorkstreams.length, 1);
+      expect(model.activeWorkstreams.single.runId, 'issue-42-new');
+
+      // If the latest run for an issue is approved, the old failure is hidden.
+      final approvedRetry = FactoryRun(
+        runId: 'issue-42-approved',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42-approved',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42-approved',
+        startedAt: DateTime(2026, 12, 31, 12),
+        outcome: RunOutcome.approved,
+      );
+      final afterShip = buildModel(history: [oldFailed, approvedRetry]);
+      expect(afterShip.activeWorkstreams, isEmpty);
+    });
+
+    test('confirms and deletes a run with D on Chat view', () {
+      final failed = FactoryRun(
+        runId: 'issue-9-failed',
+        repo: 'example/foundry-demo',
+        issueNumber: 9,
+        issueTitle: 'Failed task',
+        branch: 'foundry/issue-9-failed',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt9',
+        startedAt: DateTime(2026, 12, 31, 10),
+        outcome: RunOutcome.failed,
+      );
+      final running = FactoryRun(
+        runId: 'issue-10-running',
+        repo: 'example/foundry-demo',
+        issueNumber: 10,
+        issueTitle: 'Running task',
+        branch: 'foundry/issue-10-running',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt10',
+        startedAt: DateTime(2026, 12, 31, 11),
+        outcome: RunOutcome.running,
+      );
+
+      var model = buildModel(history: [running, failed], showClosedRuns: true);
+
+      // Refuses to delete running workstream.
+      final (blocked, blockedCmd) = model.update(charKey('D'));
+      model = blocked as FoundryTuiModel;
+      expect(model.pendingDeleteRun, isNull);
+      expect(model.statusLine, contains('Stop #10'));
+      expect(blockedCmd, isNull);
+
+      // Select failed run -> D prompts, n cancels.
+      model = model.copyWith(closedRunIndex: 1);
+      final (prompted, _) = model.update(charKey('D'));
+      model = prompted as FoundryTuiModel;
+      expect(model.pendingDeleteRun?.runId, 'issue-9-failed');
+      final (cancelled, cancelCmd) = model.update(charKey('n'));
+      model = cancelled as FoundryTuiModel;
+      expect(model.pendingDeleteRun, isNull);
+      expect(cancelCmd, isNull);
+
+      // Confirm with y -> dispatches delete command.
+      final (promptedAgain, _) = model.update(charKey('D'));
+      model = promptedAgain as FoundryTuiModel;
+      final (confirmed, delCmd) = model.update(charKey('y'));
+      model = confirmed as FoundryTuiModel;
+      expect(model.isBusy, isTrue);
+      expect(delCmd, isNotNull);
+    });
+
+    test('resizes leftPaneRatio with alt+shift+left and alt+shift+right', () {
+      var model = buildModel().copyWith(showChat: true);
+      final initial = model.leftPaneRatio;
+
+      final (wider, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.right, modifiers: {KeyMod.alt, KeyMod.shift})),
+      );
+      model = wider as FoundryTuiModel;
+      expect(model.leftPaneRatio, greaterThan(initial));
+
+      final (narrower, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.left, modifiers: {KeyMod.alt, KeyMod.shift})),
+      );
+      model = narrower as FoundryTuiModel;
+      expect(model.leftPaneRatio, closeTo(initial, 0.001));
+    });
+
+    test('shows AI summary caption from cache, triage, loading, and error states', () {
+      var model = buildModel();
+      final issue1 = model.issues.first;
+      final fp1 = IssueSummaryCache.fingerprintFor(issue1);
+
+      // Cached summary renders immediately under highlighted issue.
+      model = model.copyWith(
+        issueSummaries: {
+          1: CachedIssueSummary(
+            fingerprint: fp1,
+            summary: 'Fix auth token refresh on cold start.',
+            updatedAt: DateTime(2026, 12, 31),
+          ),
+        },
+      );
+      expect(
+        model.view().content,
+        contains('Fix auth token refresh on cold start.'),
+      );
+
+      // Triage summary takes precedence when present.
+      model = model.copyWith(
+        triageResults: const {
+          1: TriageResult(
+            issueNumber: 1,
+            decision: TriageDecision.accept,
+            summary: 'Triage summary takes priority.',
+          ),
+        },
+      );
+      expect(model.view().content, contains('Triage summary takes priority.'));
+
+      // Loading and error states render muted inline hints.
+      model = model.copyWith(
+        triageResults: const {},
+        issueSummaries: const {},
+        summaryLoadingIssues: {1},
+      );
+      expect(model.view().content, contains('Summarizing…'));
+
+      model = model.copyWith(
+        summaryLoadingIssues: const {},
+        summaryErrorIssues: {1},
+      );
+      expect(model.view().content, contains('Summary unavailable'));
+    });
+
+    test('IssueSummaryCache round-trips summaries and invalidates on content change', () {
+      final tempDir = Directory.systemTemp.createTempSync('foundry_summary_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      const issue = GitHubIssue(
+        number: 7,
+        title: 'Add retry logic',
+        body: 'Retry failed HTTP calls.',
+        state: 'OPEN',
+      );
+      const editedIssue = GitHubIssue(
+        number: 7,
+        title: 'Add retry logic',
+        body: 'Retry failed HTTP calls with jitter.',
+        state: 'OPEN',
+      );
+
+      final fp = IssueSummaryCache.fingerprintFor(issue);
+      expect(IssueSummaryCache.fingerprintFor(editedIssue), isNot(fp));
+
+      final cache = IssueSummaryCache(tempDir.path);
+      cache.saveAll({
+        7: CachedIssueSummary(
+          fingerprint: fp,
+          summary: 'Retry transient HTTP errors.',
+          updatedAt: DateTime(2026, 12, 31),
+        ),
+      });
+
+      final loaded = cache.loadAll();
+      expect(loaded[7]?.summary, 'Retry transient HTTP errors.');
+      expect(loaded[7]?.fingerprint, fp);
+    });
+
+    test('RunStore.waitForChange detects atomic run saves', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-watch-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final store = RunStore(tempDir.path);
+      store.runsDir.createSync(recursive: true);
+
+      final watcher = store.waitForChange();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      store.save(
+        FactoryRun(
+          runId: 'watch-1',
+          repo: 'example/demo',
+          issueNumber: 1,
+          issueTitle: 'Watched run',
+          branch: 'foundry/watch-1',
+          baseBranch: 'main',
+          worktreePath: '/tmp/wt',
+          startedAt: DateTime(2026, 12, 31),
+        ),
+      );
+
+      final changed = await watcher.timeout(const Duration(seconds: 3));
+      expect(changed, isTrue);
+    });
+
+    test('RunStore.waitForChange exits promptly when cancelled', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-cancel-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final store = RunStore(tempDir.path);
+      store.runsDir.createSync(recursive: true);
+
+      final cancel = Completer<void>();
+      final watcher = store.waitForChange(cancel: cancel.future);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      cancel.complete();
+
+      final changed = await watcher.timeout(const Duration(seconds: 2));
+      expect(changed, isFalse);
+    });
+  });
+
+  group('FactoryChatAgent run inspection', () {
+    test('injects focusedRun context and exposes reason/logs via list_runs and get_run', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-chat-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final store = RunStore(tempDir.path);
+      final failedRun = FactoryRun(
+        runId: 'issue-9-timeout',
+        repo: 'example/demo',
+        issueNumber: 9,
+        issueTitle: 'Investigate slow query',
+        branch: 'foundry/issue-9-timeout',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt9',
+        startedAt: DateTime(2026, 12, 31, 14),
+        outcome: RunOutcome.failed,
+        currentNode: GraphNode.plan,
+        reason: 'TimeoutException after 0:02:00: Future not completed',
+        nodeStatuses: {
+          GraphNode.issueReview: NodeStatus.passed,
+          GraphNode.plan: NodeStatus.failed,
+        },
+        logs: [
+          '[14:00:01] ▶ Plan',
+          '[14:02:01] ✗ Error: TimeoutException after 0:02:00: Future not completed',
+        ],
+      );
+      store.save(failedRun);
+
+      final fakeLlm = _ScriptedLlmClient([
+        const LlmResponse(
+          content: '',
+          toolCalls: [
+            ToolCall(id: 'c1', name: 'list_runs', arguments: {}),
+            ToolCall(
+              id: 'c2',
+              name: 'get_run',
+              arguments: {'run_id': 'issue-9-timeout'},
+            ),
+          ],
+          model: 'fake',
+        ),
+        const LlmResponse(
+          content: 'The run timed out during Plan.',
+          model: 'fake',
+        ),
+      ]);
+
+      final agent = FactoryChatAgent(
+        llm: fakeLlm,
+        github: MockGitHubClient(),
+        runStore: store,
+      );
+
+      final reply = await agent.send(
+        const [ChatMessage(sender: 'you', text: 'Why did this run fail?')],
+        focusedRun: failedRun,
+      );
+
+      expect(reply.reply, 'The run timed out during Plan.');
+      expect(fakeLlm.capturedMessages.first.first.content, contains('issue-9-timeout'));
+      expect(
+        fakeLlm.capturedMessages.first.first.content,
+        contains('TimeoutException'),
+      );
+
+      final toolMessages = fakeLlm.capturedMessages[1]
+          .where((m) => m.role == 'tool')
+          .map((m) => m.content)
+          .toList();
+      expect(toolMessages[0], contains('TimeoutException'));
+      expect(toolMessages[1], contains('Plan: failed'));
+      expect(toolMessages[1], contains('✗ Error: TimeoutException'));
+    });
+
+    test('supports retry_run, approve_run, and reject_run tools', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-ws-tools-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final store = RunStore(tempDir.path);
+      final awaitingRun = FactoryRun(
+        runId: 'issue-15-await',
+        repo: 'example/demo',
+        issueNumber: 15,
+        issueTitle: 'Add metrics',
+        branch: 'foundry/issue-15',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt15',
+        startedAt: DateTime(2026, 12, 31, 15),
+        outcome: RunOutcome.awaitingApproval,
+      );
+      store.save(awaitingRun);
+
+      final fakeLlm = _ScriptedLlmClient([
+        const LlmResponse(
+          content: '',
+          toolCalls: [
+            ToolCall(
+              id: 't1',
+              name: 'retry_run',
+              arguments: {'run_id': 'issue-15-await'},
+            ),
+            ToolCall(
+              id: 't2',
+              name: 'approve_run',
+              arguments: {'run_id': 'issue-15-await'},
+            ),
+          ],
+          model: 'fake',
+        ),
+        const LlmResponse(content: 'Done.', model: 'fake'),
+      ]);
+
+      final github = MockGitHubClient();
+      final engine = AgentGraphEngine(
+        config: const FoundryConfig(),
+        llm: fakeLlm,
+        github: github,
+        repoPath: tempDir.path,
+        runStore: store,
+      );
+      final agent = FactoryChatAgent(
+        llm: fakeLlm,
+        github: github,
+        runStore: store,
+        engine: engine,
+      );
+
+      final reply = await agent.send(
+        const [ChatMessage(sender: 'you', text: 'Retry and approve #15')],
+      );
+
+      expect(reply.retryIssueNumber, 15);
+      expect(reply.runsMutated, isTrue);
+      // Approved runs are auto-pruned from RunStore.
+      expect(store.load('issue-15-await'), isNull);
+    });
+
+    test('supports stop_run tool and marks running snapshot as held', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-stop-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final store = RunStore(tempDir.path);
+      final runningRun = FactoryRun(
+        runId: 'issue-22-running',
+        repo: 'example/demo',
+        issueNumber: 22,
+        issueTitle: 'Long task',
+        branch: 'foundry/issue-22',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt22',
+        startedAt: DateTime(2026, 12, 31, 16),
+        outcome: RunOutcome.running,
+      );
+      store.save(runningRun);
+
+      final fakeLlm = _ScriptedLlmClient([
+        const LlmResponse(
+          content: '',
+          toolCalls: [
+            ToolCall(
+              id: 's1',
+              name: 'stop_run',
+              arguments: {'run_id': 'issue-22-running'},
+            ),
+          ],
+          model: 'fake',
+        ),
+        const LlmResponse(content: 'Stopped.', model: 'fake'),
+      ]);
+
+      final github = MockGitHubClient();
+      final engine = AgentGraphEngine(
+        config: const FoundryConfig(),
+        llm: fakeLlm,
+        github: github,
+        repoPath: tempDir.path,
+        runStore: store,
+      );
+      final agent = FactoryChatAgent(
+        llm: fakeLlm,
+        github: github,
+        runStore: store,
+        engine: engine,
+      );
+
+      final reply = await agent.send(
+        const [ChatMessage(sender: 'you', text: 'Stop #22')],
+      );
+
+      expect(reply.stopRunId, 'issue-22-running');
+      expect(reply.runsMutated, isTrue);
+      expect(store.load('issue-22-running')?.outcome, RunOutcome.held);
+      expect(store.load('issue-22-running')?.reason, 'cancelled-by-user');
+    });
+
+    test('supports delete_run tool and removes snapshot from RunStore', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-del-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final store = RunStore(tempDir.path);
+      store.save(
+        FactoryRun(
+          runId: 'issue-30-failed',
+          repo: 'example/demo',
+          issueNumber: 30,
+          issueTitle: 'Old failed run',
+          branch: 'foundry/issue-30',
+          baseBranch: 'main',
+          worktreePath: '/tmp/wt30',
+          startedAt: DateTime(2026, 12, 31, 17),
+          outcome: RunOutcome.failed,
+        ),
+      );
+
+      final fakeLlm = _ScriptedLlmClient([
+        const LlmResponse(
+          content: '',
+          toolCalls: [
+            ToolCall(
+              id: 'd1',
+              name: 'delete_run',
+              arguments: {'run_id': 'issue-30-failed'},
+            ),
+          ],
+          model: 'fake',
+        ),
+        const LlmResponse(content: 'Deleted.', model: 'fake'),
+      ]);
+
+      final github = MockGitHubClient();
+      final engine = AgentGraphEngine(
+        config: const FoundryConfig(),
+        llm: fakeLlm,
+        github: github,
+        repoPath: tempDir.path,
+        runStore: store,
+      );
+      final agent = FactoryChatAgent(
+        llm: fakeLlm,
+        github: github,
+        runStore: store,
+        engine: engine,
+      );
+
+      final reply = await agent.send(
+        const [ChatMessage(sender: 'you', text: 'Delete run issue-30-failed')],
+      );
+
+      expect(reply.runsMutated, isTrue);
+      expect(store.load('issue-30-failed'), isNull);
+    });
+
+    test('supports read-only repo inspection and injects focusedTriage context', () async {
+      final tempDir = await Directory.systemTemp.createTemp('foundry-investigate-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      File('${tempDir.path}/README.md').writeAsStringSync('Hello from repo');
+
+      final store = RunStore(tempDir.path);
+      const issue = GitHubIssue(
+        number: 5,
+        title: 'Check README',
+        body: 'Verify contents',
+        state: 'OPEN',
+      );
+      const triage = TriageResult(
+        issueNumber: 5,
+        decision: TriageDecision.accept,
+        summary: 'Straightforward docs check.',
+        complexity: 'small',
+        questions: ['Should it include examples?'],
+      );
+
+      final fakeLlm = _ScriptedLlmClient([
+        const LlmResponse(
+          content: '',
+          toolCalls: [
+            ToolCall(id: 'f1', name: 'list_files', arguments: {}),
+            ToolCall(id: 'f2', name: 'read_file', arguments: {'path': 'README.md'}),
+          ],
+          model: 'fake',
+        ),
+        const LlmResponse(content: 'README looks good.', model: 'fake'),
+      ]);
+
+      final agent = FactoryChatAgent(
+        llm: fakeLlm,
+        github: MockGitHubClient(issues: const [issue]),
+        runStore: store,
+      );
+
+      final reply = await agent.send(
+        const [ChatMessage(sender: 'you', text: 'Investigate this issue')],
+        focusedIssue: issue,
+        focusedTriage: triage,
+      );
+
+      expect(reply.reply, 'README looks good.');
+      final systemPrompt = fakeLlm.capturedMessages.first.first.content;
+      expect(systemPrompt, contains('Straightforward docs check.'));
+      expect(systemPrompt, contains('Should it include examples?'));
+
+      final toolMessages = fakeLlm.capturedMessages[1]
+          .where((m) => m.role == 'tool')
+          .map((m) => m.content)
+          .toList();
+      expect(toolMessages[0], contains('README.md'));
+      expect(toolMessages[1], contains('Hello from repo'));
+    });
+  });
+
+  group('Settings menu', () {
+    test('toggles provider, edits timeout/base URL, and selects a model', () {
+      final tempDir = Directory.systemTemp.createTempSync('foundry-settings-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final configFile = '${tempDir.path}/foundry.yaml';
+      File(configFile).writeAsStringSync(
+        'repo: example/demo\n'
+        'lm_studio:\n'
+        '  base_url: http://localhost:1234/v1\n'
+        '  # keep this comment\n'
+        '  default_model: old-model\n',
+      );
+
+      var model = buildModel().copyWith();
+      model = FoundryTuiModel(
+        engine: model.engine,
+        github: model.github,
+        mockMode: true,
+        configPath: configFile,
+        resolvedRepo: 'example/foundry-demo',
+      );
+      expect(model.currentProvider, LlmProvider.mock);
+
+      // Open Settings with s.
+      final (opened, _) = model.update(charKey('s'));
+      model = opened as FoundryTuiModel;
+      expect(model.showSettings, isTrue);
+      expect(model.view().content, contains('SETTINGS — Provider, Models & Roles'));
+
+      // Toggle provider Mock -> LM Studio with p.
+      final (switched, loadCmd) = model.update(charKey('p'));
+      model = switched as FoundryTuiModel;
+      expect(model.currentProvider, LlmProvider.lmStudio);
+      expect(model.mockMode, isFalse);
+      expect(loadCmd, isNotNull);
+
+      // Move to Timeout row (index 2) and edit it to 300 -> persists to YAML.
+      model = model.copyWith(settingsIndex: 2, availableModels: const ['qwen/qwen4-35b-a3b', 'meta/muse-glimmer-1.5']);
+      final (editingTimeout, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = editingTimeout as FoundryTuiModel;
+      expect(model.settingsEditField, SettingsEditField.timeoutSeconds);
+      model = model.copyWith(settingsBuffer: '300');
+      final (savedTimeout, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = savedTimeout as FoundryTuiModel;
+      expect(model.settingsEditField, SettingsEditField.none);
+      expect(model.engine.config.lmStudio.timeoutSeconds, 300);
+      expect(model.statusLine, contains('saved'));
+      expect(
+        FoundryConfig.load(tempDir.path, configPath: configFile)
+            .lmStudio
+            .timeoutSeconds,
+        300,
+      );
+      expect(File(configFile).readAsStringSync(), contains('# keep this comment'));
+
+      // Move to Merge method row (index 4): default squash -> cycle to merge.
+      expect(model.engine.config.mergeMethod, MergeMethod.squash);
+      model = model.copyWith(settingsIndex: 4);
+      final (cycledMerge, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = cycledMerge as FoundryTuiModel;
+      expect(model.engine.config.mergeMethod, MergeMethod.merge);
+
+      // Move to Max concurrent runs row (index 5): default 1 -> cycle to 2.
+      expect(model.engine.config.maxConcurrentRuns, 1);
+      model = model.copyWith(settingsIndex: 5);
+      final (cycledConcurrency, _) =
+          model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = cycledConcurrency as FoundryTuiModel;
+      expect(model.engine.config.maxConcurrentRuns, 2);
+
+      // Move to Planner role row (index 6 + AgentRole.planner.index).
+      final plannerRow = 6 + AgentRole.planner.index;
+      model = model.copyWith(settingsIndex: plannerRow);
+      final (efforted, _) = model.update(charKey('e'));
+      model = efforted as FoundryTuiModel;
+      expect(model.engine.config.lmStudio.effortForRole('planner'), 'low');
+      final (cycledModel, _) = model.update(charKey('m'));
+      model = cycledModel as FoundryTuiModel;
+      expect(model.engine.config.lmStudio.modelForRole('planner'), 'qwen/qwen4-35b-a3b');
+
+      // Move to second fetched model (index 6 + roles.length + 1) and select it.
+      model = model.copyWith(settingsIndex: 6 + AgentRole.values.length + 1);
+      final (picked, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = picked as FoundryTuiModel;
+      expect(model.engine.config.lmStudio.defaultModel, 'meta/muse-glimmer-1.5');
+      expect(model.view().content, contains('✓ meta/muse-glimmer-1.5'));
+
+      // Verify all settings persisted to foundry.yaml.
+      final reloaded = FoundryConfig.load(tempDir.path, configPath: configFile);
+      expect(reloaded.provider, LlmProvider.lmStudio);
+      expect(reloaded.mergeMethod, MergeMethod.merge);
+      expect(reloaded.maxConcurrentRuns, 2);
+      expect(reloaded.lmStudio.timeoutSeconds, 300);
+      expect(reloaded.lmStudio.defaultModel, 'meta/muse-glimmer-1.5');
+      expect(reloaded.lmStudio.effortForRole('planner'), 'low');
+      expect(reloaded.lmStudio.modelForRole('planner'), 'qwen/qwen4-35b-a3b');
+      expect(File(configFile).readAsStringSync(), contains('# keep this comment'));
+
+      // Close with Esc.
+      final (closed, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = closed as FoundryTuiModel;
+      expect(model.showSettings, isFalse);
+    });
+
+    test('renders embedded Run pane in Issues with indicators and per-run logs',
+        () {
+      final run1 = FactoryRun(
+        runId: 'run-issue-1',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/issue-1',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt1',
+        startedAt: DateTime(2026, 12, 31, 10),
+        outcome: RunOutcome.failed,
+        planLoops: 2,
+        buildLoops: 1,
+        reason: 'tests failed',
+        logs: ['issue 1 log line'],
+      );
+      final run2 = FactoryRun(
+        runId: 'run-issue-2',
+        repo: 'example/foundry-demo',
+        issueNumber: 2,
+        issueTitle: 'Second issue',
+        branch: 'foundry/issue-2',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt2',
+        startedAt: DateTime(2026, 12, 31, 11),
+        outcome: RunOutcome.approved,
+        logs: ['issue 2 approved log'],
+      );
+
+      var model = buildModel(
+        history: [run1, run2],
+        activeView: TuiView.issues,
+      );
+
+      // Selected issue #1 has a failed run -> Run pane and indicator visible.
+      final rendered1 = model.view().content;
+      expect(rendered1, contains('[failed]'));
+      expect(rendered1, contains('RUN FAILED'));
+      expect(rendered1, contains('issue 1 log line'));
+      expect(rendered1, contains('plan 2'));
+      expect(rendered1, contains('build 1'));
+
+      // With chat pane open at tall height, Run pane stays stacked on left.
+      model = model.copyWith(showChat: true, height: 34, width: 110);
+      final renderedSideChat = model.view().content;
+      expect(renderedSideChat, contains('AGENT CHAT'));
+      expect(renderedSideChat, contains('RUN FAILED'));
+
+      // At very small height with chat pane open, Run pane hides gracefully.
+      model = model.copyWith(height: 16);
+      final renderedSmall = model.view().content;
+      expect(renderedSmall, contains('AGENT CHAT'));
+      expect(renderedSmall, isNot(contains('RUN FAILED')));
+
+      // Selecting issue #2 (approved run) hides the Run pane and resets scroll.
+      model = model.copyWith(showChat: false, height: 32, logScrollOffset: 4);
+      final (movedDown, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.down)));
+      model = movedDown as FoundryTuiModel;
+      expect(model.selectedIssue?.number, 2);
+      expect(model.logScrollOffset, 0);
+      final rendered2 = model.view().content;
+      expect(rendered2, isNot(contains('RUN APPROVED')));
+      expect(rendered2, isNot(contains('issue 2 approved log')));
+
+      // Contextual keys on issue #1: r retries, f restarts.
+      final (movedUp, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.up)));
+      model = movedUp as FoundryTuiModel;
+      final (retried, retryCmd) = model.update(charKey('r'));
+      model = retried as FoundryTuiModel;
+      expect(model.activeView, TuiView.issues);
+      expect(model.isBusy, isTrue);
+      expect(retryCmd, isNotNull);
+    });
+
+    test('compacts tool call logs and shows rolling last tool line only while running', () {
+      final running = FactoryRun(
+        runId: 'run-tools',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/1-first-issue',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt-tools',
+        startedAt: DateTime(2026, 1, 1),
+        outcome: RunOutcome.running,
+        currentNode: GraphNode.build,
+        logs: [
+          '[12:00:01] ▶ Build',
+          '[12:00:02]   tool: read_file',
+          '[12:00:03]   tool: edit_file',
+          '[12:00:04]   slice 1/2: core',
+          '[12:00:05]   tool: run_command',
+        ],
+      );
+
+      final model = buildModel(
+        activeView: TuiView.issues,
+        history: [running],
+      ).copyWith(width: 120, height: 44, showChat: true);
+
+      final content = model.view().content;
+      expect(content, contains('RUN RUNNING'));
+      expect(content, contains('last tool: run_command (3 calls)'));
+      // Tool lines are omitted from the log list itself.
+      expect(content, isNot(contains('[12:00:02]')));
+      expect(content, isNot(contains('[12:00:03]')));
+      expect(content, isNot(contains('[12:00:05]')));
+      // Non-tool milestone logs stay visible.
+      expect(content, contains('▶ Build'));
+      expect(content, contains('slice 1/2: core'));
+      // Compact 3-column node grid is used even at tall height (44).
+      final plainLines = content
+          .split('\n')
+          .map((l) => l.replaceAll(RegExp(r'\x1B\[[0-9;]*m'), ''))
+          .toList();
+      final lastToolIdx =
+          plainLines.indexWhere((l) => l.contains('last tool: run_command'));
+      final logsHeaderIdx =
+          plainLines.indexWhere((l) => l.contains('Recent Logs'));
+      expect(lastToolIdx, greaterThan(-1));
+      expect(logsHeaderIdx, greaterThan(lastToolIdx));
+      expect(
+        plainLines.any((l) => l.contains('Scope') && l.contains('Plan Rev')),
+        isTrue,
+      );
+      // Every body row containing the pane divider keeps it aligned at the same column.
+      final dividerPositions = plainLines
+          .skip(2)
+          .where((l) => l.contains('│'))
+          .map((l) => l.indexOf('│'))
+          .toSet();
+      expect(dividerPositions.length, 1);
+      // Persisted run.logs remain untouched.
+      expect(running.logs.length, 5);
+
+      // Chat Workstreams card still shows the latest tool line.
+      final chatModel = model.copyWith(activeView: TuiView.chat);
+      expect(chatModel.view().content, contains('tool: run_command'));
+
+      // Single tool call uses singular grammar.
+      final oneTool = FactoryRun(
+        runId: 'run-one-tool',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/1-first-issue',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt-one',
+        startedAt: DateTime(2026, 1, 2),
+        outcome: RunOutcome.running,
+        currentNode: GraphNode.build,
+        logs: ['[12:00:01]   tool: read_file'],
+      );
+      final oneToolModel = buildModel(
+        activeView: TuiView.issues,
+        history: [oneTool],
+      ).copyWith(width: 120, height: 44);
+      expect(oneToolModel.view().content, contains('last tool: read_file (1 call)'));
+
+      // Non-running outcome hides last tool line and still omits tool logs.
+      final failed = FactoryRun(
+        runId: 'run-failed-tools',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/1-first-issue',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt-failed',
+        startedAt: DateTime(2026, 1, 3),
+        outcome: RunOutcome.failed,
+        reason: 'verify failed',
+        logs: [
+          '[12:00:01] ▶ Build',
+          '[12:00:02]   tool: read_file',
+          '[12:00:03] ✗ Verify failed',
+        ],
+      );
+      final failedModel = buildModel(
+        activeView: TuiView.issues,
+        history: [failed],
+      ).copyWith(width: 120, height: 44);
+      final failedContent = failedModel.view().content;
+      expect(failedContent, contains('RUN FAILED'));
+      expect(failedContent, isNot(contains('last tool:')));
+      expect(failedContent, isNot(contains('tool: read_file')));
+      expect(failedContent, contains('✗ Verify failed'));
+    });
+
+    test('scrolls Agent Chat with Up/Down and PgUp/PgDn, clamps, and resets on send or /clear', () {
+      final messages = [
+        for (var i = 1; i <= 25; i++)
+          ChatMessage(sender: i.isOdd ? 'you' : 'agent', text: 'Message $i'),
+      ];
+      var model = buildModel().copyWith(
+        width: 104,
+        height: 24,
+        showChat: true,
+        chatFocused: true,
+        chatMessages: messages,
+      );
+
+      // Initially pinned to the bottom, showing the latest message without an ↑ badge.
+      final initialView = model.view().content;
+      expect(initialView, contains('Message 25'));
+      expect(initialView, isNot(contains('· ↑')));
+      expect(initialView, contains('↑/↓ PgUp/PgDn scroll'));
+
+      // Up scrolls 1 line up.
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.up))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 1);
+      expect(model.view().content, contains('AGENT CHAT · #1 · ↑1'));
+
+      // PgUp scrolls 4 lines up.
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.pageUp))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 5);
+      expect(model.view().content, contains('AGENT CHAT · #1 · ↑5'));
+
+      // Down scrolls 1 line down.
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.down))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 4);
+
+      // PgDn scrolls 4 lines down and clamps at 0.
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.pageDown))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 0);
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.down))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 0);
+
+      // Scrolling way up clamps at maxOffset so a single Down responds immediately.
+      for (var i = 0; i < 40; i++) {
+        model = model.update(KeyPressMsg(TeaKey(code: KeyCode.pageUp))).$1
+            as FoundryTuiModel;
+      }
+      final maxOffset = model.chatScrollOffset;
+      expect(maxOffset, greaterThan(0));
+      expect(model.view().content, contains('Message 1'));
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.down))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, maxOffset - 1);
+
+      // Sending a message snaps back to the bottom.
+      model = model.copyWith(chatInput: 'hello');
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 0);
+
+      // /clear resets scroll offset as well.
+      model = model.copyWith(chatScrollOffset: 6, chatInput: '/clear');
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter))).$1
+          as FoundryTuiModel;
+      expect(model.chatScrollOffset, 0);
+      expect(model.chatMessages, isEmpty);
+    });
+
+    test('preserves reading position when an agent reply arrives while scrolled up', () async {
+      final completer = Completer<LlmResponse>();
+      final tempDir = Directory.systemTemp.createTempSync('foundry_tui_scroll_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final github = MockGitHubClient();
+      final engine = AgentGraphEngine(
+        config: const FoundryConfig(),
+        llm: _DeferredLlmClient(completer.future),
+        github: github,
+        repoPath: tempDir.path,
+        dryRun: true,
+      );
+      var model = FoundryTuiModel(
+        engine: engine,
+        github: github,
+        mockMode: true,
+        width: 104,
+        height: 24,
+        showChat: true,
+        chatFocused: true,
+        chatMessages: [
+          for (var i = 1; i <= 25; i++)
+            ChatMessage(sender: i.isOdd ? 'you' : 'agent', text: 'Message $i'),
+        ],
+        chatInput: 'question',
+        resolvedRepo: 'example/foundry-demo',
+      );
+
+      // Send a message (resets offset to 0, starts pending reply).
+      final (sentModel, cmd) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = sentModel as FoundryTuiModel;
+      expect(model.chatBusy, isTrue);
+      expect(cmd, isNotNull);
+
+      // Scroll up while waiting for the reply.
+      for (var i = 0; i < 6; i++) {
+        model = model.update(KeyPressMsg(TeaKey(code: KeyCode.pageUp))).$1
+            as FoundryTuiModel;
+      }
+      final offsetBefore = model.chatScrollOffset;
+      expect(offsetBefore, greaterThan(0));
+      final viewBefore = model.view().content;
+      expect(viewBefore, contains('Message 15'));
+
+      // Complete the agent reply and deliver its message.
+      completer.complete(const LlmResponse(content: 'Reply line one\nReply line two'));
+      final replyMsg = await _firstMatchingMsg(cmd!);
+      final (afterReply, _) = model.update(replyMsg);
+      model = afterReply as FoundryTuiModel;
+      expect(model.chatBusy, isFalse);
+      expect(model.chatScrollOffset, greaterThan(offsetBefore));
+      expect(model.view().content, contains('Message 15'));
+    });
+
+    test('help pane lists Agent Chat scroll keys', () {
+      var model = buildModel();
+      model = model.update(charKey('?')).$1 as FoundryTuiModel;
+      final content = model.view().content;
+      expect(content, contains('Scroll chat history 1 line'));
+      expect(content, contains('Scroll chat history 4 lines'));
+    });
+  });
+}
+
+Future<Msg> _firstMatchingMsg(Cmd cmd) async {
+  final result = await cmd();
+  if (result is BatchMsg) {
+    for (final child in result.cmds) {
+      final msg = await child();
+      if (msg != null && msg.runtimeType.toString().contains('Chat')) {
+        return msg;
+      }
+    }
+  }
+  if (result != null && result.runtimeType.toString().contains('Chat')) {
+    return result;
+  }
+  throw StateError('No chat reply message found in command result: $result');
+}
+
+class _DeferredLlmClient extends LlmClient {
+  _DeferredLlmClient(this._future);
+
+  final Future<LlmResponse> _future;
+
+  @override
+  Future<LlmResponse> complete({
+    required AgentRole role,
+    required List<LlmMessage> messages,
+    List<ToolDefinition> tools = const [],
+    bool jsonMode = false,
+  }) =>
+      _future;
+}
+
+class _ScriptedLlmClient extends LlmClient {
+  _ScriptedLlmClient(this._responses);
+
+  final List<LlmResponse> _responses;
+  final List<List<LlmMessage>> capturedMessages = [];
+  int _index = 0;
+
+  @override
+  Future<LlmResponse> complete({
+    required AgentRole role,
+    required List<LlmMessage> messages,
+    List<ToolDefinition> tools = const [],
+    bool jsonMode = false,
+  }) async {
+    capturedMessages.add(List<LlmMessage>.from(messages));
+    return _responses[_index++];
+  }
+}
