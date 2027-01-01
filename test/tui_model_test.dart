@@ -122,6 +122,27 @@ void main() {
     return (model: model, engine: engine, scheduler: scheduler);
   }
 
+  KeyPressMsg ctrlCKey() =>
+      KeyPressMsg(TeaKey(code: KeyCode.rune, text: 'c', modifiers: {KeyMod.ctrl}));
+
+  FactoryRun makeRun({
+    required String runId,
+    required int issueNumber,
+    RunOutcome outcome = RunOutcome.running,
+    DateTime? startedAt,
+  }) =>
+      FactoryRun(
+        runId: runId,
+        repo: 'example/foundry-demo',
+        issueNumber: issueNumber,
+        issueTitle: 'Issue #$issueNumber',
+        branch: 'foundry/$runId',
+        baseBranch: 'main',
+        worktreePath: '/tmp/$runId',
+        startedAt: startedAt ?? DateTime(2026, 12, 31, 9),
+        outcome: outcome,
+      );
+
   KeyPressMsg charKey(String ch) =>
       KeyPressMsg(TeaKey(code: KeyCode.rune, text: ch));
 
@@ -3786,6 +3807,365 @@ void main() {
       final launches = scheduler.nextToDispatch();
       expect(launches, hasLength(1));
       expect(launches.first.run.runId, runId);
+    });
+
+    group('quit confirmation dialog', () {
+      void expectStateUnchanged(
+        FoundryTuiModel before,
+        FoundryTuiModel after,
+      ) {
+        expect(after.showQuitConfirm, isFalse);
+        expect(after.selectedIndex, before.selectedIndex);
+        expect(after.chatMessages, before.chatMessages);
+        expect(after.chatInput, before.chatInput);
+        expect(after.chatScrollOffset, before.chatScrollOffset);
+        expect(after.issueFormMode, before.issueFormMode);
+        expect(after.formBuffer, before.formBuffer);
+        expect(after.pendingIssueTitle, before.pendingIssueTitle);
+        expect(after.settingsEditField, before.settingsEditField);
+        expect(after.settingsBuffer, before.settingsBuffer);
+        expect(after.settingsIndex, before.settingsIndex);
+        expect(after.logScrollOffset, before.logScrollOffset);
+        expect(identical(after.activeRun, before.activeRun), isTrue);
+        expect(after.historyRuns, before.historyRuns);
+        expect(after.isBusy, before.isBusy);
+        expect(after.chatBusy, before.chatBusy);
+      }
+
+      test('opens on q from Issues view without quitting', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++);
+        final (opened, cmd) = model.update(charKey('q'));
+        model = opened as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        final content = model.view().content;
+        expect(content, contains('Quit Foundry?'));
+        expect(content, contains('y / Enter: quit'));
+        expect(content, contains('n / Esc / q: cancel'));
+      });
+
+      test('opens on Ctrl+C from Chat view without quitting', () {
+        var quitCalls = 0;
+        var model = buildModel(
+          activeView: TuiView.chat,
+          onQuit: () => quitCalls++,
+        );
+        final (opened, cmd) = model.update(ctrlCKey());
+        model = opened as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expect(model.view().content, contains('Quit Foundry?'));
+      });
+
+      test('opens on q from help and settings overlays when not editing', () {
+        var model = buildModel().copyWith(showHelp: true);
+        final (fromHelp, _) = model.update(charKey('q'));
+        expect((fromHelp as FoundryTuiModel).showQuitConfirm, isTrue);
+
+        model = buildModel().copyWith(showSettings: true);
+        final (fromSettings, _) = model.update(charKey('q'));
+        expect((fromSettings as FoundryTuiModel).showQuitConfirm, isTrue);
+      });
+
+      test('confirms quit via y through the existing quit path', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++);
+        final (opened, _) = model.update(charKey('q'));
+        model = opened as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        final (confirmed, cmd) = model.update(charKey('y'));
+        model = confirmed as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(cmd, isNotNull);
+        expect(quitCalls, 1);
+      });
+
+      test('confirms quit via Enter through the existing quit path', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++);
+        final (opened, _) = model.update(ctrlCKey());
+        model = opened as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        final (confirmed, cmd) =
+            model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+        model = confirmed as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(cmd, isNotNull);
+        expect(quitCalls, 1);
+      });
+
+      test('cancel via n preserves pre-dialog state', () {
+        var quitCalls = 0;
+        final before = buildModel(onQuit: () => quitCalls++).copyWith(
+          selectedIndex: 1,
+          chatMessages: const [ChatMessage(sender: 'you', text: 'kept')],
+          chatInput: 'draft',
+          chatScrollOffset: 2,
+          formBuffer: 'form text',
+          pendingIssueTitle: 'Pending title',
+          settingsBuffer: 'settings text',
+          settingsIndex: 3,
+          logScrollOffset: 4,
+          isBusy: true,
+          chatBusy: true,
+        );
+        final (opened, _) = before.update(charKey('q'));
+        final dialog = opened as FoundryTuiModel;
+        expect(dialog.showQuitConfirm, isTrue);
+        final (cancelled, cmd) = dialog.update(charKey('n'));
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expectStateUnchanged(before, cancelled as FoundryTuiModel);
+      });
+
+      test('cancel via Esc preserves pre-dialog state', () {
+        var quitCalls = 0;
+        final before = buildModel(onQuit: () => quitCalls++).copyWith(
+          selectedIndex: 1,
+          chatMessages: const [ChatMessage(sender: 'you', text: 'kept')],
+          chatInput: 'draft',
+          chatScrollOffset: 2,
+          formBuffer: 'form text',
+          pendingIssueTitle: 'Pending title',
+          settingsBuffer: 'settings text',
+          settingsIndex: 3,
+          logScrollOffset: 4,
+          isBusy: true,
+          chatBusy: true,
+        );
+        final (opened, _) = before.update(charKey('q'));
+        final dialog = opened as FoundryTuiModel;
+        expect(dialog.showQuitConfirm, isTrue);
+        final (cancelled, cmd) =
+            dialog.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expectStateUnchanged(before, cancelled as FoundryTuiModel);
+      });
+
+      test('cancel via q preserves pre-dialog state and does not quit', () {
+        var quitCalls = 0;
+        final before = buildModel(onQuit: () => quitCalls++).copyWith(
+          selectedIndex: 1,
+          chatMessages: const [ChatMessage(sender: 'you', text: 'kept')],
+          chatInput: 'draft',
+          chatScrollOffset: 2,
+          formBuffer: 'form text',
+          pendingIssueTitle: 'Pending title',
+          settingsBuffer: 'settings text',
+          settingsIndex: 3,
+          logScrollOffset: 4,
+          isBusy: true,
+          chatBusy: true,
+        );
+        final (opened, _) = before.update(charKey('q'));
+        final dialog = opened as FoundryTuiModel;
+        expect(dialog.showQuitConfirm, isTrue);
+        final (cancelled, cmd) = dialog.update(charKey('q'));
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expectStateUnchanged(before, cancelled as FoundryTuiModel);
+      });
+
+      test('other keys are ignored while open without stacking', () {
+        var quitCalls = 0;
+        final before = buildModel(onQuit: () => quitCalls++);
+        final (opened, _) = before.update(charKey('q'));
+        var dialog = opened as FoundryTuiModel;
+        expect(dialog.showQuitConfirm, isTrue);
+        for (final key in <KeyPressMsg>[
+          charKey('j'),
+          charKey('k'),
+          charKey('c'),
+          KeyPressMsg(TeaKey(code: KeyCode.up)),
+          KeyPressMsg(TeaKey(code: KeyCode.down)),
+          ctrlCKey(),
+        ]) {
+          final (next, cmd) = dialog.update(key);
+          dialog = next as FoundryTuiModel;
+          expect(cmd, isNull);
+          expect(quitCalls, 0);
+          expect(dialog.showQuitConfirm, isTrue);
+          expect(dialog.selectedIndex, before.selectedIndex);
+          expect(dialog.chatInput, before.chatInput);
+        }
+        // Still a single dialog: one cancel dismisses it.
+        final (cancelled, _) = dialog.update(charKey('n'));
+        expect((cancelled as FoundryTuiModel).showQuitConfirm, isFalse);
+      });
+
+      test('q while chatFocused inserts text and does not open dialog', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++).copyWith(
+          showChat: true,
+          chatFocused: true,
+        );
+        final (next, cmd) = model.update(charKey('q'));
+        model = next as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expect(model.chatInput, 'q');
+      });
+
+      test('Ctrl+C while chatFocused opens quit confirmation without quitting', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++).copyWith(
+          showChat: true,
+          chatFocused: true,
+        );
+        final (next, cmd) = model.update(ctrlCKey());
+        model = next as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+      });
+
+      test('q while editing an issue form inserts text, no dialog', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++).copyWith(
+          issueFormMode: IssueFormMode.createTitle,
+        );
+        final (next, cmd) = model.update(charKey('q'));
+        model = next as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expect(model.formBuffer, 'q');
+      });
+
+      test('Ctrl+C while editing an issue form opens quit confirmation without quitting',
+          () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++).copyWith(
+          issueFormMode: IssueFormMode.createTitle,
+        );
+        final (next, cmd) = model.update(ctrlCKey());
+        model = next as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+      });
+
+      test('q while editing a settings field inserts text, no dialog', () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++).copyWith(
+          showSettings: true,
+          settingsEditField: SettingsEditField.baseUrl,
+        );
+        final (next, cmd) = model.update(charKey('q'));
+        model = next as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expect(model.settingsBuffer, 'q');
+      });
+
+      test('Ctrl+C while editing a settings field opens quit confirmation without quitting',
+          () {
+        var quitCalls = 0;
+        var model = buildModel(onQuit: () => quitCalls++).copyWith(
+          showSettings: true,
+          settingsEditField: SettingsEditField.baseUrl,
+        );
+        final (next, cmd) = model.update(ctrlCKey());
+        model = next as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+      });
+
+      test('warns about a running run', () {
+        final model = buildModel(
+          activeRun: makeRun(runId: 'run-1', issueNumber: 1),
+        ).copyWith(showQuitConfirm: true);
+        final content = model.view().content;
+        expect(content, contains('Quit Foundry?'));
+        expect(content, contains('Quitting now may lose work'));
+        expect(content, contains('1 run running'));
+      });
+
+      test('warns about awaitingInput and awaitingApproval runs', () {
+        final model = buildModel(
+          history: [
+            makeRun(
+              runId: 'run-awaiting-input',
+              issueNumber: 1,
+              outcome: RunOutcome.awaitingInput,
+            ),
+            makeRun(
+              runId: 'run-awaiting-approval',
+              issueNumber: 2,
+              outcome: RunOutcome.awaitingApproval,
+              startedAt: DateTime(2026, 12, 31, 10),
+            ),
+          ],
+        ).copyWith(showQuitConfirm: true);
+        final content = model.view().content;
+        expect(content, contains('Quitting now may lose work'));
+        expect(content, contains('1 run awaiting input'));
+        expect(content, contains('1 run awaiting approval'));
+      });
+
+      test('warns about an unsent unfocused chat draft', () {
+        final model = buildModel().copyWith(
+          chatInput: 'unsent draft',
+          showQuitConfirm: true,
+        );
+        final content = model.view().content;
+        expect(content, contains('Quitting now may lose work'));
+        expect(content, contains('unsent chat draft'));
+      });
+
+      test('warns when chatBusy or isBusy', () {
+        final chatBusyModel =
+            buildModel().copyWith(chatBusy: true, showQuitConfirm: true);
+        expect(chatBusyModel.view().content, contains('chat reply in progress'));
+        final busyModel =
+            buildModel().copyWith(isBusy: true, showQuitConfirm: true);
+        expect(busyModel.view().content, contains('operation in progress'));
+      });
+
+      test('warns about in-progress form and settings edits', () {
+        final formModel = buildModel().copyWith(
+          issueFormMode: IssueFormMode.createTitle,
+          showQuitConfirm: true,
+        );
+        expect(formModel.view().content, contains('in-progress issue form'));
+        final settingsModel = buildModel().copyWith(
+          settingsEditField: SettingsEditField.baseUrl,
+          showQuitConfirm: true,
+        );
+        expect(settingsModel.view().content, contains('in-progress settings edit'));
+      });
+
+      test('shows only the plain prompt when idle', () {
+        final model = buildModel().copyWith(showQuitConfirm: true);
+        final content = model.view().content;
+        expect(content, contains('Quit Foundry?'));
+        expect(content, isNot(contains('Quitting now may lose work')));
+        expect(content, isNot(contains('unsent chat draft')));
+        expect(content, isNot(contains('running')));
+      });
+
+      test('copyWith defaults showQuitConfirm to false and preserves onQuit',
+          () {
+        var quitCalls = 0;
+        final model = buildModel(onQuit: () => quitCalls++);
+        expect(model.showQuitConfirm, isFalse);
+        final copied = model.copyWith(selectedIndex: 1);
+        expect(copied.showQuitConfirm, isFalse);
+        expect(copied.selectedIndex, 1);
+        final (opened, _) = copied.update(charKey('q'));
+        final dialog = opened as FoundryTuiModel;
+        expect(dialog.showQuitConfirm, isTrue);
+        final (_, cmd) = dialog.update(charKey('y'));
+        expect(cmd, isNotNull);
+        expect(quitCalls, 1);
+      });
     });
   });
 }
