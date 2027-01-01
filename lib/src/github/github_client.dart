@@ -4,9 +4,32 @@ import 'dart:io';
 import '../models/factory_state.dart';
 import '../models/issue.dart';
 
+/// Result of creating (or reusing) a GitHub repository via `gh repo create`.
+class CreatedRepo {
+  const CreatedRepo({
+    required this.nameWithOwner,
+    required this.url,
+    required this.remote,
+    this.alreadyExisted = false,
+  });
+
+  final String nameWithOwner;
+  final String url;
+  final String remote;
+  final bool alreadyExisted;
+}
+
 /// Interface for GitHub issue & PR operations.
 abstract class GitHubClient {
   Future<String> currentRepo();
+
+  Future<CreatedRepo> createRepo({
+    required String name,
+    String? owner,
+    bool isPrivate = false,
+    String? description,
+    String remote = 'origin',
+  });
 
   Future<List<GitHubIssue>> listIssues({
     String? repo,
@@ -76,6 +99,71 @@ class GhCliGitHubClient implements GitHubClient {
   const GhCliGitHubClient({this.workingDirectory});
 
   final String? workingDirectory;
+
+  /// Builds the `gh repo create` CLI argument list.
+  static List<String> buildCreateRepoArgs({
+    required String name,
+    String? owner,
+    bool isPrivate = false,
+    String? description,
+    String remote = 'origin',
+  }) {
+    final slug = (owner != null && owner.trim().isNotEmpty)
+        ? '${owner.trim()}/$name'
+        : name;
+    return [
+      'repo',
+      'create',
+      slug,
+      isPrivate ? '--private' : '--public',
+      '--source=.',
+      '--remote=$remote',
+      if (description != null && description.trim().isNotEmpty) ...[
+        '--description',
+        description.trim(),
+      ],
+    ];
+  }
+
+  @override
+  Future<CreatedRepo> createRepo({
+    required String name,
+    String? owner,
+    bool isPrivate = false,
+    String? description,
+    String remote = 'origin',
+  }) async {
+    final args = buildCreateRepoArgs(
+      name: name,
+      owner: owner,
+      isPrivate: isPrivate,
+      description: description,
+      remote: remote,
+    );
+    final res = await _gh(args);
+    final rawOut = res.stdout.toString().trim();
+    final urlMatch = RegExp(r'https?://\S+').firstMatch(rawOut);
+    final url = urlMatch?.group(0) ?? rawOut;
+    String nameWithOwner = (owner != null && owner.trim().isNotEmpty)
+        ? '${owner.trim()}/$name'
+        : name;
+    final slugMatch = RegExp(r'github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$').firstMatch(url);
+    if (slugMatch != null) {
+      nameWithOwner = slugMatch.group(1)!;
+    } else {
+      try {
+        final viewed = await currentRepo();
+        if (viewed.isNotEmpty) nameWithOwner = viewed;
+      } catch (_) {
+        // Keep fallback slug if `gh repo view` is unavailable.
+      }
+    }
+    return CreatedRepo(
+      nameWithOwner: nameWithOwner,
+      url: url,
+      remote: remote,
+    );
+  }
 
   @override
   Future<String> currentRepo() async {
@@ -382,6 +470,29 @@ class MockGitHubClient implements GitHubClient {
   final List<PrRecord> openedPrs = [];
   final List<(int, String)> prComments = [];
   final List<int> mergedPrs = [];
+
+  final List<CreatedRepo> createdRepos = [];
+
+  @override
+  Future<CreatedRepo> createRepo({
+    required String name,
+    String? owner,
+    bool isPrivate = false,
+    String? description,
+    String remote = 'origin',
+  }) async {
+    final resolvedOwner = (owner != null && owner.trim().isNotEmpty)
+        ? owner.trim()
+        : (repoName.contains('/') ? repoName.split('/').first : 'example');
+    final nameWithOwner = '$resolvedOwner/$name';
+    final created = CreatedRepo(
+      nameWithOwner: nameWithOwner,
+      url: 'https://github.com/$nameWithOwner',
+      remote: remote,
+    );
+    createdRepos.add(created);
+    return created;
+  }
 
   @override
   Future<String> currentRepo() async => repoName;

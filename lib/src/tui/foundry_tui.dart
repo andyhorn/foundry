@@ -50,9 +50,10 @@ enum SettingsEditField {
 }
 
 final class _IssuesLoadedMsg extends Msg {
-  const _IssuesLoadedMsg(this.issues, {this.repo = ''});
+  const _IssuesLoadedMsg(this.issues, {this.repo = '', this.statusOverride});
   final List<GitHubIssue> issues;
   final String repo;
+  final String? statusOverride;
 }
 
 final class _HistoryLoadedMsg extends Msg {
@@ -723,7 +724,7 @@ final class FoundryTuiModel extends Model {
           null,
         );
 
-      case _IssuesLoadedMsg(:final issues, :final repo):
+      case _IssuesLoadedMsg(:final issues, :final repo, :final statusOverride):
         final nextIdx =
             issues.isEmpty ? 0 : selectedIndex.clamp(0, issues.length - 1);
         final updated = copyWith(
@@ -731,7 +732,7 @@ final class FoundryTuiModel extends Model {
           resolvedRepo: repo.isNotEmpty ? repo : resolvedRepo,
           selectedIndex: nextIdx,
           isBusy: false,
-          statusLine: 'Loaded ${issues.length} issue(s).',
+          statusLine: statusOverride ?? 'Loaded ${issues.length} issue(s).',
         );
         final closed = updated.closedRuns;
         final clampedClosedIdx =
@@ -876,20 +877,50 @@ final class FoundryTuiModel extends Model {
                     _wrapChatMessages(chatMessages, chatW).length)
             : 0;
         final followUps = <Cmd>[];
-        if (reply.issuesMutated || reply.runsMutated) followUps.add(_loadIssuesCmd());
+        if (reply.issuesMutated || reply.runsMutated || reply.createdRepo != null) {
+          followUps.add(_loadIssuesCmd());
+        }
         if (reply.runsMutated) followUps.add(_loadHistoryCmd());
         var nextModel = copyWith(
           chatMessages: nextMsgs,
           chatScrollOffset: nextScrollOffset,
           chatBusy: false,
+          resolvedRepo: reply.createdRepo ?? resolvedRepo,
           statusLine: reply.retryIssueNumber != null
               ? 'Starting retry run for #${reply.retryIssueNumber}...'
-              : reply.runsMutated
-                  ? 'Workstreams updated via chat.'
-                  : reply.issuesMutated
-                      ? 'Issues updated via chat — refreshing.'
-                      : 'Agent replied.',
+              : reply.createdRepo != null
+                  ? 'Created repo ${reply.createdRepo}.'
+                  : reply.configMutated
+                      ? 'Reloaded foundry.yaml.'
+                      : reply.runsMutated
+                          ? 'Workstreams updated via chat.'
+                          : reply.issuesMutated
+                              ? 'Issues updated via chat — refreshing.'
+                              : 'Agent replied.',
         );
+        if (reply.configMutated) {
+          final reloaded = FoundryConfig.load(
+            engine.repoPath,
+            configPath: configPath,
+          );
+          final (reloadedModel, closeCmd) = nextModel._applyLlmSettings(
+            provider: reloaded.provider,
+            config: reloaded,
+            statusLine: nextModel.statusLine,
+            persist: false,
+          );
+          nextModel = reloadedModel;
+          if (closeCmd != null) followUps.add(closeCmd);
+        } else if (reply.createdRepo != null) {
+          final nextChat = FactoryChatAgent(
+            llm: nextModel.engine.llm,
+            github: nextModel.github,
+            runStore: nextModel.engine.runStore,
+            engine: nextModel.engine,
+            repo: reply.createdRepo,
+          );
+          nextModel = nextModel.copyWith(chatAgent: nextChat);
+        }
         final stopId = reply.stopRunId;
         if (stopId != null) {
           final cancelled = scheduler.cancel(stopId);
@@ -2141,12 +2172,32 @@ final class FoundryTuiModel extends Model {
     );
   }
 
+  static bool isNoRepoError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('not a git repository') ||
+        msg.contains('no git remotes found') ||
+        msg.contains('could not determine') ||
+        msg.contains('no github remotes') ||
+        msg.contains('does not have any commits');
+  }
+
   Cmd _loadIssuesCmd() => () async {
         try {
-          final targetRepo = repo ?? await github.currentRepo();
+          final targetRepo = (repo != null && repo!.isNotEmpty)
+              ? repo!
+              : (resolvedRepo.isNotEmpty
+                  ? resolvedRepo
+                  : await github.currentRepo());
           final list = await github.listIssues(repo: targetRepo);
           return _IssuesLoadedMsg(list, repo: targetRepo);
         } catch (e) {
+          if (isNoRepoError(e)) {
+            return const _IssuesLoadedMsg(
+              [],
+              statusOverride:
+                  'No git repo / GitHub remote yet — open Agent Chat (c) to initialize.',
+            );
+          }
           return _ErrorMsg(e.toString());
         }
       };

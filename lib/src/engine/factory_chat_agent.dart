@@ -1,5 +1,9 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
+import '../config/foundry_config.dart';
 import '../github/github_client.dart';
 import '../llm/llm_client.dart';
 import '../llm/tool_loop.dart';
@@ -36,6 +40,8 @@ class ChatReply {
     this.retryIssueNumber,
     this.resumeRunId,
     this.stopRunId,
+    this.createdRepo,
+    this.configMutated = false,
   });
 
   final String reply;
@@ -45,6 +51,8 @@ class ChatReply {
   final int? retryIssueNumber;
   final String? resumeRunId;
   final String? stopRunId;
+  final String? createdRepo;
+  final bool configMutated;
 }
 
 /// Conversational agent for managing Foundry runs and GitHub issues.
@@ -75,6 +83,68 @@ Keep replies concise, direct, and grounded in tool output.
 ''';
 
   static const List<ToolDefinition> tools = [
+    ToolDefinition(
+      name: 'init_git_repo',
+      description:
+          'Initialize a local git repository in the current workspace directory (idempotent: skips if .git already exists).',
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'default_branch': {
+            'type': 'string',
+            'description': 'Default branch name (defaults to "main").',
+          },
+        },
+      },
+    ),
+    ToolDefinition(
+      name: 'create_github_repo',
+      description:
+          'Create a GitHub repository via gh and add it as a git remote without committing or pushing automatically (idempotent: skips if the remote already exists).',
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'name': {
+            'type': 'string',
+            'description': 'Repository name (defaults to directory basename).',
+          },
+          'owner': {
+            'type': 'string',
+            'description': 'Optional GitHub owner or organization (defaults to personal account).',
+          },
+          'private': {
+            'type': 'boolean',
+            'description': 'Create a private repo instead of public (defaults to false).',
+          },
+          'description': {
+            'type': 'string',
+            'description': 'Optional GitHub repository description.',
+          },
+          'remote': {
+            'type': 'string',
+            'description': 'Git remote name (defaults to "origin").',
+          },
+        },
+      },
+    ),
+    ToolDefinition(
+      name: 'init_foundry_config',
+      description:
+          'Scaffold foundry.yaml using Foundry defaults and ensure .foundry/ is listed in .gitignore (idempotent: skips existing foundry.yaml unless force is true).',
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'repo': {
+            'type': 'string',
+            'description': 'Optional owner/repo slug to write into foundry.yaml.',
+          },
+          'force': {
+            'type': 'boolean',
+            'description': 'Overwrite existing foundry.yaml (defaults to false).',
+          },
+        },
+      },
+    ),
     ToolDefinition(
       name: 'list_files',
       description:
@@ -346,7 +416,9 @@ Keep replies concise, direct, and grounded in tool output.
     final guardedPaths = engine?.config.guardedPaths ?? const ['foundry.yaml'];
     systemBuf.write(
       '\nRepository guardrails:\n'
-      '- Your codebase tools (list_files, read_file) are read-only; you cannot edit repository files.\n'
+      '- Your codebase tools (list_files, read_file) are read-only; you cannot edit general repository source files.\n'
+      '- For setting up a new directory, you have dedicated idempotent tools: init_git_repo, create_github_repo, and init_foundry_config.\n'
+      '- create_github_repo creates a public repo by default (unless private is requested) and wires the remote without committing or pushing automatically.\n'
       '- Guarded paths (${guardedPaths.join(', ')}) cannot be modified by the Builder during a factory run either.\n'
       '- If a problem is in a guarded path (such as foundry.yaml), do NOT advise updating the issue for the next run to fix it — tell the user to fix it externally.\n'
       '- If a problem is missing or placeholder verification scripts in unguarded repo paths, recommend opening a separate GitHub issue instead of folding it into an unrelated issue.\n',
@@ -399,6 +471,8 @@ Keep replies concise, direct, and grounded in tool output.
     int? retryIssueNumber;
     String? resumeRunId;
     String? stopRunId;
+    String? createdRepo;
+    var configMutated = false;
 
     final maxTurns = engine?.config.maxChatTurns ?? _defaultMaxToolTurns;
     final loopRes = await runToolLoop(
@@ -420,6 +494,12 @@ Keep replies concise, direct, and grounded in tool output.
         if (result.stopRunId != null) {
           stopRunId = result.stopRunId;
         }
+        if (result.createdRepo != null) {
+          createdRepo = result.createdRepo;
+        }
+        if (result.configMutated) {
+          configMutated = true;
+        }
         toolNotes.add('${call.name}: ${_shortLine(result.output)}');
         return result.output;
       },
@@ -437,6 +517,8 @@ Keep replies concise, direct, and grounded in tool output.
       retryIssueNumber: retryIssueNumber,
       resumeRunId: resumeRunId,
       stopRunId: stopRunId,
+      createdRepo: createdRepo,
+      configMutated: configMutated,
     );
   }
 
@@ -446,6 +528,15 @@ Keep replies concise, direct, and grounded in tool output.
   }) async {
     try {
       switch (call.name) {
+        case 'init_git_repo':
+          return await _execInitGitRepo(call);
+
+        case 'create_github_repo':
+          return await _execCreateGitHubRepo(call);
+
+        case 'init_foundry_config':
+          return _execInitFoundryConfig(call, repo: repo);
+
         case 'list_files' || 'read_file':
           final rootPath = engine?.repoPath ?? runStore.repoPath;
           final tools = WorkspaceTools(
@@ -728,6 +819,117 @@ Keep replies concise, direct, and grounded in tool output.
     }
   }
 
+  Future<_ToolExecutionResult> _execInitGitRepo(ToolCall call) async {
+    final rootPath = engine?.repoPath ?? runStore.repoPath;
+    final defaultBranchRaw = (call.arguments['default_branch'] ?? 'main').toString().trim();
+    final defaultBranch = defaultBranchRaw.isEmpty ? 'main' : defaultBranchRaw;
+    final gitDir = Directory(p.join(rootPath, '.git'));
+    if (gitDir.existsSync()) {
+      final branchRes = await Process.run(
+        'git',
+        ['branch', '--show-current'],
+        workingDirectory: rootPath,
+      );
+      final current = branchRes.exitCode == 0 ? branchRes.stdout.toString().trim() : '';
+      final suffix = current.isNotEmpty ? ' (branch: $current)' : '';
+      return _ToolExecutionResult('Git repository already initialized$suffix.');
+    }
+    final res = await Process.run(
+      'git',
+      ['init', '-b', defaultBranch],
+      workingDirectory: rootPath,
+    );
+    if (res.exitCode != 0) {
+      return _ToolExecutionResult('Error running git init: ${res.stderr.toString().trim()}');
+    }
+    return _ToolExecutionResult('Initialized git repository on branch $defaultBranch.');
+  }
+
+  Future<_ToolExecutionResult> _execCreateGitHubRepo(ToolCall call) async {
+    final rootPath = engine?.repoPath ?? runStore.repoPath;
+    final remoteRaw = (call.arguments['remote'] ?? 'origin').toString().trim();
+    final remote = remoteRaw.isEmpty ? 'origin' : remoteRaw;
+
+    final remoteCheck = await Process.run(
+      'git',
+      ['remote', 'get-url', remote],
+      workingDirectory: rootPath,
+    );
+    if (remoteCheck.exitCode == 0) {
+      final existingUrl = remoteCheck.stdout.toString().trim();
+      return _ToolExecutionResult(
+        'Remote "$remote" already exists ($existingUrl); skipped creating GitHub repository.',
+      );
+    }
+
+    final nameRaw = call.arguments['name']?.toString().trim();
+    final name = (nameRaw != null && nameRaw.isNotEmpty)
+        ? nameRaw
+        : p.basename(p.normalize(rootPath));
+    final owner = call.arguments['owner']?.toString().trim();
+    final isPrivate = call.arguments['private'] == true;
+    final description = call.arguments['description']?.toString().trim();
+
+    final created = await github.createRepo(
+      name: name,
+      owner: (owner != null && owner.isNotEmpty) ? owner : null,
+      isPrivate: isPrivate,
+      description: (description != null && description.isNotEmpty) ? description : null,
+      remote: remote,
+    );
+    final visibility = isPrivate ? 'private' : 'public';
+    return _ToolExecutionResult(
+      'Created $visibility GitHub repo ${created.nameWithOwner} (${created.url}) and added remote "$remote" (no commit or push performed).',
+      createdRepo: created.nameWithOwner,
+    );
+  }
+
+  _ToolExecutionResult _execInitFoundryConfig(
+    ToolCall call, {
+    String? repo,
+  }) {
+    final rootPath = engine?.repoPath ?? runStore.repoPath;
+    final configFile = File(p.join(rootPath, 'foundry.yaml'));
+    final force = call.arguments['force'] == true;
+    final repoArg = call.arguments['repo']?.toString().trim();
+    final resolvedRepo = (repoArg != null && repoArg.isNotEmpty) ? repoArg : repo;
+
+    final notes = <String>[];
+    var mutated = false;
+    if (configFile.existsSync() && !force) {
+      notes.add('foundry.yaml already exists (skipped; pass force: true to overwrite).');
+    } else {
+      final config = engine?.config;
+      final yaml = FoundryConfig.defaultYaml(
+        repo: resolvedRepo,
+        baseUrl: config?.lmStudio.baseUrl ?? 'http://localhost:1234/v1',
+        defaultModel: config?.lmStudio.defaultModel ?? 'local-model',
+      );
+      configFile.parent.createSync(recursive: true);
+      configFile.writeAsStringSync(yaml);
+      notes.add('Wrote ${configFile.path}.');
+      mutated = true;
+    }
+
+    final gitignoreFile = File(p.join(rootPath, '.gitignore'));
+    if (!gitignoreFile.existsSync()) {
+      gitignoreFile.writeAsStringSync('.foundry/\n');
+      notes.add('Created .gitignore with .foundry/.');
+    } else {
+      final existing = gitignoreFile.readAsStringSync();
+      final lines = existing.split('\n').map((l) => l.trim()).toSet();
+      if (!lines.contains('.foundry/') && !lines.contains('.foundry')) {
+        final prefix = existing.isEmpty || existing.endsWith('\n') ? '' : '\n';
+        gitignoreFile.writeAsStringSync('$existing$prefix.foundry/\n');
+        notes.add('Added .foundry/ to .gitignore.');
+      } else {
+        notes.add('.gitignore already ignores .foundry/.');
+      }
+    }
+
+    return _ToolExecutionResult(notes.join(' '), configMutated: mutated);
+  }
+
   static String _formatRunSummary(FactoryRun run, {int maxLogs = 60}) {
     final buf = StringBuffer()
       ..writeln('Run: ${run.runId}')
@@ -797,6 +999,8 @@ class _ToolExecutionResult {
     this.retryIssueNumber,
     this.resumeRunId,
     this.stopRunId,
+    this.createdRepo,
+    this.configMutated = false,
   });
 
   final String output;
@@ -805,4 +1009,6 @@ class _ToolExecutionResult {
   final int? retryIssueNumber;
   final String? resumeRunId;
   final String? stopRunId;
+  final String? createdRepo;
+  final bool configMutated;
 }
