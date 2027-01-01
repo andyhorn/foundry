@@ -1,0 +1,47 @@
+# Foundry configuration (copy to foundry.yaml in your target repo)
+
+# GitHub repository (owner/repo). Omit to infer from `gh repo view`.
+# repo: owner/repo
+
+# LM Studio OpenAI-compatible endpoint
+lm_studio:
+  base_url: http://localhost:1234/v1
+  api_key: lm-studio
+  default_model: local-model
+  temperature: 0.2
+  # Per-role model overrides (optional)
+  models:
+    # triage: qwen2.5-coder-7b-instruct
+    # issue_reviewer: qwen2.5-coder-14b-instruct
+    # planner: qwen2.5-coder-14b-instruct
+    # plan_reviewer: qwen2.5-coder-14b-instruct
+    # builder: qwen2.5-coder-32b-instruct
+    # code_reviewer: qwen2.5-coder-14b-instruct
+    # pr_reviewer: qwen2.5-coder-14b-instruct
+
+# Commands executed during the verify gate inside each worktree
+verify:
+  - echo "Configure verify commands in foundry.yaml"
+
+# Paths the builder is not allowed to modify
+guarded_paths:
+  - foundry.yaml
+
+# Retry limits
+max_plan_loops: 3
+max_build_loops: 3
+
+# Agent messaging soft caps
+max_asks_per_run: 5
+max_notifies_per_run: 10
+
+# Notification delivery when Issue/Run Agent Chat pane is hidden
+notifications:
+  os_enabled: true
+  bell_enabled: true
+
+# PR mode: single or stacked
+pr_mode: single
+
+# Base directory for isolated worktrees (defaults to ../<repo>.foundry)
+# worktree_root: ../my-repo.foundry

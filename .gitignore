@@ -1,0 +1,5 @@
+.dart_tool/
+build/
+.foundry/
+*.log
+.DS_Store
