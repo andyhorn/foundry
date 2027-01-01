@@ -252,6 +252,10 @@ class AgentGraphEngine {
     GitHubIssue issue, {
     String? repo,
     String? runId,
+    String? baseBranch,
+    String? stackId,
+    String? parentRunId,
+    int? parentIssueNumber,
     void Function(RunEvent event)? onEvent,
     RunCancelToken? cancelToken,
     FactoryRun? resumeFrom,
@@ -288,13 +292,13 @@ class AgentGraphEngine {
     final String resolvedRunId;
     final String wtPath;
     final String branch;
-    final String baseBranch;
+    final String resolvedBaseBranch;
     final FactoryRun run;
 
     if (resuming) {
       resolvedRunId = resumeFrom.runId;
       branch = resumeFrom.branch;
-      baseBranch = resumeFrom.baseBranch;
+      resolvedBaseBranch = baseBranch ?? resumeFrom.baseBranch;
       if (worktreeExists) {
         wtPath = resumeFrom.worktreePath;
       } else if (dryRun) {
@@ -302,7 +306,10 @@ class AgentGraphEngine {
             ? resumeFrom.worktreePath
             : '$repoPath/.foundry/mock-worktree/$resolvedRunId';
       } else {
-        final wt = await worktrees.create(runId: resolvedRunId);
+        final wt = await worktrees.create(
+          runId: resolvedRunId,
+          baseBranch: resolvedBaseBranch,
+        );
         wtPath = wt.worktreePath;
       }
       run = FactoryRun(
@@ -311,7 +318,7 @@ class AgentGraphEngine {
         issueNumber: resumeFrom.issueNumber,
         issueTitle: resumeFrom.issueTitle,
         branch: branch,
-        baseBranch: baseBranch,
+        baseBranch: resolvedBaseBranch,
         worktreePath: wtPath,
         startedAt: resumeFrom.startedAt,
         outcome: RunOutcome.running,
@@ -336,18 +343,24 @@ class AgentGraphEngine {
         reviews: List<ReviewVerdict>.from(resumeFrom.reviews),
         prs: List<PrRecord>.from(resumeFrom.prs),
         logs: List<String>.from(resumeFrom.logs),
+        stackId: stackId ?? resumeFrom.stackId,
+        parentRunId: parentRunId ?? resumeFrom.parentRunId,
+        parentIssueNumber: parentIssueNumber ?? resumeFrom.parentIssueNumber,
       );
     } else {
       resolvedRunId = runId ?? _generateRunId(issue.number);
       if (dryRun) {
         wtPath = '$repoPath/.foundry/mock-worktree/$resolvedRunId';
         branch = 'foundry/$resolvedRunId';
-        baseBranch = 'main';
+        resolvedBaseBranch = baseBranch ?? 'main';
       } else {
-        final wt = await worktrees.create(runId: resolvedRunId);
+        final wt = await worktrees.create(
+          runId: resolvedRunId,
+          baseBranch: baseBranch,
+        );
         wtPath = wt.worktreePath;
         branch = wt.branch;
-        baseBranch = wt.baseBranch;
+        resolvedBaseBranch = wt.baseBranch;
       }
       run = FactoryRun(
         runId: resolvedRunId,
@@ -355,12 +368,16 @@ class AgentGraphEngine {
         issueNumber: issue.number,
         issueTitle: issue.title,
         branch: branch,
-        baseBranch: baseBranch,
+        baseBranch: resolvedBaseBranch,
         worktreePath: wtPath,
         startedAt: DateTime.now(),
+        stackId: stackId,
+        parentRunId: parentRunId,
+        parentIssueNumber: parentIssueNumber,
       );
       await _pruneSupersededRuns(issue.number, keepRunId: resolvedRunId);
     }
+    final baseBranchEffective = resolvedBaseBranch;
 
     void emit(RunEvent event) {
       onEvent?.call(event);
@@ -409,7 +426,7 @@ class AgentGraphEngine {
         log('↻ Resuming run $resolvedRunId from ${resumeAt.label}...');
       } else {
         log('Started run $runId for #$resolvedRepo/${issue.number}: ${issue.title}');
-        log('Branch: $branch (base: $baseBranch)${dryRun ? ' [mock]' : ''}');
+        log('Branch: $branch (base: $baseBranchEffective)${dryRun ? ' [mock]' : ''}');
       }
 
       if (cancelToken?.isCancelled == true) return finishCancelled();
@@ -502,8 +519,9 @@ class AgentGraphEngine {
         commandTimeout: Duration(seconds: config.commandTimeoutSeconds),
         cancel: cancelToken?.onCancel,
       );
-      final stackedSlices =
-          config.prMode == PrMode.stacked && plan.slices.length > 1;
+      final stackedSlices = run.stackId == null &&
+          config.prMode == PrMode.stacked &&
+          plan.slices.length > 1;
       var stackedBranchesCreated = false;
       var buildPassed = resumeAt.index > GraphNode.codeReview.index;
       List<String> buildFeedback = const [];
@@ -597,7 +615,7 @@ class AgentGraphEngine {
 
         final diffText = dryRun
             ? '(mock diff for #${issue.number})'
-            : await worktrees.diff(wtPath, baseRef: baseBranch);
+            : await worktrees.diff(wtPath, baseRef: baseBranchEffective);
         lastDiffText = diffText;
 
         startNode(GraphNode.codeReview, iteration: i);
@@ -666,7 +684,7 @@ class AgentGraphEngine {
           ? lastDiffText
           : (dryRun
               ? '(mock diff for #${issue.number})'
-              : await worktrees.diff(wtPath, baseRef: baseBranch));
+              : await worktrees.diff(wtPath, baseRef: baseBranchEffective));
       final prVerdict = await _reviewPrs(
         run: run,
         brief: brief,
@@ -696,6 +714,9 @@ class AgentGraphEngine {
       // 6. Awaiting Human Approval
       run.currentNode = GraphNode.awaitApproval;
       run.nodeStatuses[GraphNode.awaitApproval] = NodeStatus.waiting;
+      if (resuming && run.stackId != null) {
+        await cascadeRebaseDownstream(run, onLog: log);
+      }
       return _finish(
         run,
         RunOutcome.awaitingApproval,
@@ -1256,7 +1277,9 @@ class AgentGraphEngine {
       ..writeln()
       ..writeln('_Opened by Foundry run `${run.runId}`._');
 
-    if (config.prMode == PrMode.stacked && plan.slices.length > 1) {
+    if (run.stackId == null &&
+        config.prMode == PrMode.stacked &&
+        plan.slices.length > 1) {
       var parentBranch = run.baseBranch;
       for (var i = 0; i < plan.slices.length; i++) {
         final slice = plan.slices[i];
@@ -1353,7 +1376,105 @@ class AgentGraphEngine {
     return run;
   }
 
+  /// Returns all runs in [stackId] ordered bottom-up (root first).
+  List<FactoryRun> stackRuns(String stackId) {
+    final members = runStore
+        .listAll()
+        .where((r) => r.stackId == stackId)
+        .toList();
+    if (members.length <= 1) return members;
+
+    final byId = {for (final r in members) r.runId: r};
+    final childrenByParent = <String, List<FactoryRun>>{};
+    final roots = <FactoryRun>[];
+    for (final r in members) {
+      final pid = r.parentRunId;
+      if (pid == null || !byId.containsKey(pid)) {
+        roots.add(r);
+      } else {
+        childrenByParent.putIfAbsent(pid, () => []).add(r);
+      }
+    }
+
+    final ordered = <FactoryRun>[];
+    final visited = <String>{};
+    void visit(FactoryRun r) {
+      if (!visited.add(r.runId)) return;
+      ordered.add(r);
+      final children = childrenByParent[r.runId] ?? const [];
+      for (final c in children) {
+        visit(c);
+      }
+    }
+
+    for (final root in roots) {
+      visit(root);
+    }
+    for (final r in members) {
+      visit(r);
+    }
+    return ordered;
+  }
+
+  /// Finds the immediate downstream child run in the same stack, if any.
+  FactoryRun? immediateChildOf(FactoryRun parent) {
+    final stackId = parent.stackId;
+    if (stackId == null || stackId.isEmpty) return null;
+    return runStore
+        .listAll()
+        .where((r) => r.stackId == stackId && r.parentRunId == parent.runId)
+        .firstOrNull;
+  }
+
+  /// Automatically rebases downstream stack branch(es) onto [updatedParent]'s
+  /// updated branch and re-runs `verify` when the parent pushes new commits.
+  Future<void> cascadeRebaseDownstream(
+    FactoryRun updatedParent, {
+    void Function(String message)? onLog,
+  }) async {
+    var parent = updatedParent;
+    while (true) {
+      final child = immediateChildOf(parent);
+      if (child == null) break;
+      if (child.outcome == RunOutcome.queued) {
+        child.baseBranch = parent.branch;
+        runStore.save(child);
+        parent = child;
+        continue;
+      }
+      if (child.worktreePath.isEmpty) break;
+      onLog?.call(
+        '↻ Rebasing downstream #${child.issueNumber} (${child.branch}) onto ${parent.branch}...',
+      );
+      if (!dryRun) {
+        await worktrees.rebaseOnto(
+          child.worktreePath,
+          branch: child.branch,
+          newBase: parent.branch,
+        );
+        await worktrees.pushForceWithLease(child.worktreePath, child.branch);
+      }
+      final verifyOut = await _verify(
+        child.worktreePath,
+        GuardedPaths(config.guardedPaths),
+      );
+      child.verifyResults = verifyOut.results;
+      child.guardHits = verifyOut.guardHits;
+      child.log('↻ Rebased onto updated parent ${parent.branch} and re-ran verify.');
+      runStore.save(child);
+      if (!verifyOut.allPassed) {
+        throw StateError(
+          'Downstream #${child.issueNumber} (${child.runId}) failed verify after rebase onto ${parent.branch}.',
+        );
+      }
+      parent = child;
+    }
+  }
+
   /// Approves a run awaiting approval, optionally merging PR(s) and cleaning up.
+  ///
+  /// When merging a PR that has a downstream child in the same stack, retargets
+  /// the child PR's base branch to [run.baseBranch] and rebases the child branch.
   ///
   /// Throws [StateError] if [run] is not currently [RunOutcome.awaitingApproval].
   Future<void> approveRun(
@@ -1378,6 +1499,14 @@ class AgentGraphEngine {
         );
         run.log('Merged PR #${pr.number} ($mergeMethod).');
       }
+      final child = immediateChildOf(run);
+      if (child != null) {
+        await _retargetAndRebaseChild(
+          child,
+          oldBase: run.branch,
+          newBase: run.baseBranch,
+        );
+      }
     }
     run.outcome = RunOutcome.approved;
     run.nodeStatuses[GraphNode.awaitApproval] = NodeStatus.passed;
@@ -1385,6 +1514,72 @@ class AgentGraphEngine {
 
     // Auto-prune approved runs (worktree, local branch, and JSON snapshot).
     await deleteRun(run, deleteBranch: true);
+  }
+
+  /// Merges all runs in the stack containing [anyRunInStack] bottom-up.
+  Future<List<FactoryRun>> mergeStack(
+    FactoryRun anyRunInStack, {
+    String mergeMethod = 'squash',
+    bool deleteBranch = false,
+  }) async {
+    final stackId = anyRunInStack.stackId;
+    if (stackId == null || stackId.isEmpty) {
+      await approveRun(
+        anyRunInStack,
+        merge: true,
+        mergeMethod: mergeMethod,
+        deleteBranch: deleteBranch,
+      );
+      return [anyRunInStack];
+    }
+    final ordered = stackRuns(stackId);
+    final merged = <FactoryRun>[];
+    for (final member in ordered) {
+      if (member.outcome == RunOutcome.approved) continue;
+      if (member.outcome != RunOutcome.awaitingApproval) {
+        throw StateError(
+          'Cannot merge stack $stackId: run ${member.runId} (#${member.issueNumber}) is ${member.outcome.name}, not awaitingApproval.',
+        );
+      }
+      await approveRun(
+        member,
+        merge: true,
+        mergeMethod: mergeMethod,
+        deleteBranch: deleteBranch,
+      );
+      merged.add(member);
+    }
+    return merged;
+  }
+
+  Future<void> _retargetAndRebaseChild(
+    FactoryRun child, {
+    required String oldBase,
+    required String newBase,
+  }) async {
+    for (var i = 0; i < child.prs.length; i++) {
+      final pr = child.prs[i];
+      await github.updatePullRequestBase(
+        pr.number,
+        baseBranch: newBase,
+        repo: child.repo,
+      );
+      child.prs[i] = pr.copyWith(baseBranch: newBase);
+    }
+    if (!dryRun && child.worktreePath.isNotEmpty) {
+      await worktrees.rebaseOnto(
+        child.worktreePath,
+        branch: child.branch,
+        oldBase: oldBase,
+        newBase: newBase,
+      );
+      await worktrees.pushForceWithLease(child.worktreePath, child.branch);
+    }
+    child.baseBranch = newBase;
+    child.parentRunId = null;
+    child.parentIssueNumber = null;
+    child.log('Retargeted PR base to $newBase and rebased ${child.branch}.');
+    runStore.save(child);
   }
 
   /// Best-effort auto-prune of older non-running attempts for [issueNumber].

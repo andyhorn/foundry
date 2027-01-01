@@ -294,6 +294,21 @@ class PrRecord {
   final String headBranch;
   final String baseBranch;
 
+  PrRecord copyWith({
+    int? number,
+    String? title,
+    String? url,
+    String? headBranch,
+    String? baseBranch,
+  }) =>
+      PrRecord(
+        number: number ?? this.number,
+        title: title ?? this.title,
+        url: url ?? this.url,
+        headBranch: headBranch ?? this.headBranch,
+        baseBranch: baseBranch ?? this.baseBranch,
+      );
+
   factory PrRecord.fromJson(Map<String, Object?> json) => PrRecord(
         number: (json['number'] as num?)?.toInt() ?? 0,
         title: (json['title'] ?? '').toString(),
@@ -340,6 +355,9 @@ class FactoryRun {
     List<ReviewVerdict>? reviews,
     List<PrRecord>? prs,
     List<String>? logs,
+    this.stackId,
+    this.parentRunId,
+    this.parentIssueNumber,
   })  : nodeStatuses = nodeStatuses ??
             {for (final n in GraphNode.values) n: NodeStatus.pending},
         answeredQuestions = answeredQuestions ?? [],
@@ -354,7 +372,7 @@ class FactoryRun {
   final int issueNumber;
   final String issueTitle;
   final String branch;
-  final String baseBranch;
+  String baseBranch;
   final String worktreePath;
   final DateTime startedAt;
   DateTime? completedAt;
@@ -375,6 +393,9 @@ class FactoryRun {
   final List<ReviewVerdict> reviews;
   final List<PrRecord> prs;
   final List<String> logs;
+  String? stackId;
+  String? parentRunId;
+  int? parentIssueNumber;
 
   void log(String message) {
     final ts = DateTime.now().toIso8601String().substring(11, 19);
@@ -411,6 +432,9 @@ class FactoryRun {
         'reviews': reviews.map((r) => r.toJson()).toList(),
         'prs': prs.map((p) => p.toJson()).toList(),
         'logs': logs,
+        'stackId': stackId,
+        'parentRunId': parentRunId,
+        'parentIssueNumber': parentIssueNumber,
       };
 
   factory FactoryRun.fromJson(Map<String, Object?> json) {
@@ -477,6 +501,9 @@ class FactoryRun {
       reviews: _listOf(json['reviews'], ReviewVerdict.fromJson),
       prs: _listOf(json['prs'], PrRecord.fromJson),
       logs: _strList(json['logs']),
+      stackId: json['stackId']?.toString(),
+      parentRunId: json['parentRunId']?.toString(),
+      parentIssueNumber: (json['parentIssueNumber'] as num?)?.toInt(),
     );
   }
 }

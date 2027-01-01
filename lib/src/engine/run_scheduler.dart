@@ -141,12 +141,70 @@ class RunScheduler {
     return recovered;
   }
 
+  /// Returns `true` if [run]'s parent run (if any) has opened its PR and is
+  /// ready for a downstream stack run to branch off it.
+  bool isParentReady(FactoryRun run) {
+    final parentId = run.parentRunId;
+    if (parentId == null || parentId.isEmpty) return true;
+    final parent = runStore.load(parentId);
+    if (parent == null) return false;
+    final readyOutcome = parent.outcome == RunOutcome.awaitingApproval ||
+        parent.outcome == RunOutcome.approved;
+    return readyOutcome && parent.branch.isNotEmpty && parent.prs.isNotEmpty;
+  }
+
+  /// Resolves the parent run for [run], or `null` if standalone / missing.
+  FactoryRun? parentRunOf(FactoryRun run) {
+    final parentId = run.parentRunId;
+    if (parentId == null || parentId.isEmpty) return null;
+    return runStore.load(parentId);
+  }
+
+  /// Enqueues an ordered list of issues as a linear stack (`main ← #1 ← #2 ← ...`).
+  List<EnqueueResult> enqueueStack(
+    List<GitHubIssue> orderedIssues, {
+    String? repo,
+    String? stackId,
+    FactoryRun? initialParent,
+  }) {
+    if (orderedIssues.isEmpty) return const [];
+    final resolvedStackId = stackId ??
+        initialParent?.stackId ??
+        _generateStackId(orderedIssues.first.number);
+    final results = <EnqueueResult>[];
+    FactoryRun? prevRun = initialParent;
+    if (initialParent != null && initialParent.stackId == null) {
+      initialParent.stackId = resolvedStackId;
+      runStore.save(initialParent);
+    }
+
+    for (final issue in orderedIssues) {
+      final res = enqueue(
+        issue,
+        repo: repo,
+        stackId: resolvedStackId,
+        parentRunId: prevRun?.runId,
+        parentIssueNumber: prevRun?.issueNumber,
+        baseBranch: prevRun != null && prevRun.branch.isNotEmpty
+            ? prevRun.branch
+            : 'main',
+      );
+      results.add(res);
+      prevRun = res.run;
+    }
+    return results;
+  }
+
   /// Enqueues [issue] (or resumes [resumeFrom]) as a persisted [RunOutcome.queued]
-  /// run and immediately reserves a slot if one is available.
+  /// run and immediately reserves a slot if one is available and its parent is ready.
   EnqueueResult enqueue(
     GitHubIssue issue, {
     String? repo,
     FactoryRun? resumeFrom,
+    String? stackId,
+    String? parentRunId,
+    int? parentIssueNumber,
+    String? baseBranch,
   }) {
     if (isIssueActiveOrQueued(
       issue.number,
@@ -208,33 +266,52 @@ class RunScheduler {
         reviews: List<ReviewVerdict>.from(resumeFrom.reviews),
         prs: List<PrRecord>.from(resumeFrom.prs),
         logs: List<String>.from(resumeFrom.logs),
+        stackId: stackId ?? resumeFrom.stackId,
+        parentRunId: parentRunId ?? resumeFrom.parentRunId,
+        parentIssueNumber: parentIssueNumber ?? resumeFrom.parentIssueNumber,
       );
       run.log('⏳ Queued for resume.');
     } else {
       final runId = _generateRunId(issue.number);
+      final resolvedBase = baseBranch ??
+          (parentRunId != null
+              ? (runStore.load(parentRunId)?.branch ?? 'main')
+              : 'main');
       run = FactoryRun(
         runId: runId,
         repo: resolvedRepo,
         issueNumber: issue.number,
         issueTitle: issue.title,
         branch: 'foundry/$runId',
-        baseBranch: 'main',
+        baseBranch: resolvedBase.isNotEmpty ? resolvedBase : 'main',
         worktreePath: '',
         startedAt: DateTime.now(),
         outcome: RunOutcome.queued,
+        stackId: stackId,
+        parentRunId: parentRunId,
+        parentIssueNumber: parentIssueNumber,
       );
-      run.log('⏳ Queued for execution.');
+      if (parentIssueNumber != null) {
+        run.log('⏳ Queued in stack (blocked by #$parentIssueNumber).');
+      } else {
+        run.log('⏳ Queued for execution.');
+      }
     }
 
     runStore.save(run);
 
-    if (hasSlot) {
-      final token = _reserveSlot(run);
-      run.outcome = RunOutcome.running;
-      runStore.save(run);
+    final parentReady = isParentReady(run);
+    if (hasSlot && parentReady) {
+      final parent = parentRunOf(run);
+      final effectiveRun = (parent != null && parent.branch.isNotEmpty && !resuming)
+          ? _withBaseBranch(run, parent.branch)
+          : run;
+      final token = _reserveSlot(effectiveRun);
+      effectiveRun.outcome = RunOutcome.running;
+      runStore.save(effectiveRun);
       return EnqueueResult(
         status: EnqueueStatus.started,
-        run: run,
+        run: effectiveRun,
         cancelToken: token,
         message: resuming
             ? 'Resuming #${issue.number}...'
@@ -247,18 +324,26 @@ class RunScheduler {
       status: EnqueueStatus.queued,
       run: run,
       queuePosition: pos,
-      message: 'Queued #${issue.number} (position $pos).',
+      message: !parentReady && run.parentIssueNumber != null
+          ? 'Queued #${issue.number} (waiting for #${run.parentIssueNumber} PR).'
+          : 'Queued #${issue.number} (position $pos).',
     );
   }
 
-  /// Reserves slots for queued runs in FIFO order up to [maxConcurrency].
+  /// Reserves slots for eligible queued runs in FIFO order up to [maxConcurrency].
   List<ScheduledLaunch> nextToDispatch() {
     final launches = <ScheduledLaunch>[];
     if (!hasSlot) return launches;
-    for (final run in queuedRuns()) {
+    for (final queued in queuedRuns()) {
       if (!hasSlot) break;
+      if (!isParentReady(queued)) continue;
+      final isResume =
+          queued.issueBrief != null || queued.answeredQuestions.isNotEmpty;
+      final parent = parentRunOf(queued);
+      final run = (parent != null && parent.branch.isNotEmpty && !isResume)
+          ? _withBaseBranch(queued, parent.branch)
+          : queued;
       final token = _reserveSlot(run);
-      final isResume = run.issueBrief != null || run.answeredQuestions.isNotEmpty;
       run.outcome = RunOutcome.running;
       runStore.save(run);
       launches.add(
@@ -310,6 +395,45 @@ class RunScheduler {
     _activeCancelTokens[run.runId] = token;
     _activeIssues[run.runId] = run.issueNumber;
     return token;
+  }
+
+  FactoryRun _withBaseBranch(FactoryRun run, String nextBase) => FactoryRun(
+        runId: run.runId,
+        repo: run.repo,
+        issueNumber: run.issueNumber,
+        issueTitle: run.issueTitle,
+        branch: run.branch,
+        baseBranch: nextBase,
+        worktreePath: run.worktreePath,
+        startedAt: run.startedAt,
+        completedAt: run.completedAt,
+        outcome: run.outcome,
+        reason: run.reason,
+        currentNode: run.currentNode,
+        nodeStatuses: Map<GraphNode, NodeStatus>.from(run.nodeStatuses),
+        issueBrief: run.issueBrief,
+        plan: run.plan,
+        planLoops: run.planLoops,
+        buildLoops: run.buildLoops,
+        asksCount: run.asksCount,
+        notifiesCount: run.notifiesCount,
+        pendingQuestion: run.pendingQuestion,
+        answeredQuestions: List<PendingQuestion>.from(run.answeredQuestions),
+        verifyResults: List<VerifyResult>.from(run.verifyResults),
+        guardHits: List<String>.from(run.guardHits),
+        reviews: List<ReviewVerdict>.from(run.reviews),
+        prs: List<PrRecord>.from(run.prs),
+        logs: List<String>.from(run.logs),
+        stackId: run.stackId,
+        parentRunId: run.parentRunId,
+        parentIssueNumber: run.parentIssueNumber,
+      );
+
+  String _generateStackId(int rootIssueNumber) {
+    final now = DateTime.now();
+    final ts =
+        '${now.year}${_p2(now.month)}${_p2(now.day)}-${_p2(now.hour)}${_p2(now.minute)}${_p2(now.second)}';
+    return 'stack-$rootIssueNumber-$ts';
   }
 
   String _generateRunId(int issueNumber) {

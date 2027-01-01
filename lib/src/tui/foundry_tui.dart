@@ -9,6 +9,7 @@ import '../engine/factory_chat_agent.dart';
 import '../engine/issue_summary_cache.dart';
 import '../engine/notifier.dart';
 import '../engine/run_scheduler.dart';
+import '../engine/stack_dependencies.dart';
 import '../github/github_client.dart';
 import '../llm/llm_client.dart';
 import '../llm/lm_studio_client.dart';
@@ -239,6 +240,7 @@ final class FoundryTuiModel extends Model {
     this.activeView = TuiView.issues,
     this.issues = const [],
     this.selectedIndex = 0,
+    this.selectedStackIssues = const [],
     this.showChat = false,
     this.showClosedRuns = false,
     this.closedRunIndex = 0,
@@ -309,6 +311,7 @@ final class FoundryTuiModel extends Model {
   final TuiView activeView;
   final List<GitHubIssue> issues;
   final int selectedIndex;
+  final List<int> selectedStackIssues;
   final bool showChat;
   final bool showClosedRuns;
   final int closedRunIndex;
@@ -362,6 +365,7 @@ final class FoundryTuiModel extends Model {
     TuiView? activeView,
     List<GitHubIssue>? issues,
     int? selectedIndex,
+    List<int>? selectedStackIssues,
     bool? showChat,
     bool? showClosedRuns,
     int? closedRunIndex,
@@ -433,6 +437,7 @@ final class FoundryTuiModel extends Model {
         activeView: activeView ?? this.activeView,
         issues: issues ?? this.issues,
         selectedIndex: selectedIndex ?? this.selectedIndex,
+        selectedStackIssues: selectedStackIssues ?? this.selectedStackIssues,
         showChat: showChat ?? this.showChat,
         showClosedRuns: showClosedRuns ?? this.showClosedRuns,
         closedRunIndex: closedRunIndex ?? this.closedRunIndex,
@@ -1856,6 +1861,114 @@ final class FoundryTuiModel extends Model {
         }
         return (this, null);
 
+      case ' ':
+        final issue = selectedIssue;
+        if (issue == null || showClosedRuns) return (this, null);
+        final next = List<int>.from(selectedStackIssues);
+        if (next.contains(issue.number)) {
+          next.remove(issue.number);
+        } else {
+          next.add(issue.number);
+        }
+        final label = next.isEmpty
+            ? 'Stack selection cleared.'
+            : 'Stack selection: ${next.map((n) => '#$n').join(' -> ')} (press S to enqueue).';
+        return (
+          copyWith(selectedStackIssues: next, statusLine: label),
+          null,
+        );
+
+      case 'S':
+        if (selectedStackIssues.isEmpty) {
+          return (
+            copyWith(
+              statusLine:
+                  'Select issues with Space first, then press S to enqueue a stack.',
+            ),
+            null,
+          );
+        }
+        final ordered = <GitHubIssue>[];
+        for (final num in selectedStackIssues) {
+          final found = issues.where((i) => i.number == num).firstOrNull;
+          if (found != null) ordered.add(found);
+        }
+        if (ordered.isEmpty) return (this, null);
+        try {
+          for (final issue in ordered) {
+            parseSingleBlockedBy(issue.body, issueNumber: issue.number);
+          }
+        } on StackDependencyException catch (e) {
+          return (copyWith(statusLine: e.message), null);
+        }
+        final results = scheduler.enqueueStack(
+          ordered,
+          repo: resolvedRepo.isNotEmpty ? resolvedRepo : repo,
+        );
+        final orderLabel = ordered.map((i) => '#${i.number}').join(' -> ');
+        final started = results.where((r) => r.wasStarted).firstOrNull;
+        if (started == null) {
+          return (
+            copyWith(
+              selectedStackIssues: const [],
+              statusLine: 'Enqueued stack: $orderLabel.',
+            ),
+            _loadHistoryCmd(),
+          );
+        }
+        final firstIssue =
+            ordered.firstWhere((i) => i.number == started.run.issueNumber);
+        final queue = <RunEvent>[];
+        final nextQueues = Map<String, List<RunEvent>>.from(runEventQueues)
+          ..[started.run.runId] = queue;
+        return (
+          copyWith(
+            selectedStackIssues: const [],
+            isBusy: true,
+            activeRun: started.run,
+            activeRunCancelToken: started.cancelToken,
+            chatFocused: false,
+            liveLogs: ['Starting stack ($orderLabel)...'],
+            runLogs: _withRunLogs(
+              started.run.runId,
+              ['Starting stack ($orderLabel)...'],
+            ),
+            logScrollOffset: 0,
+            runEventQueues: nextQueues,
+            eventQueue: queue,
+            statusLine: 'Running stack: $orderLabel...',
+          ),
+          batch([
+            _startRunCmd(
+              firstIssue,
+              queue,
+              runId: started.run.runId,
+              cancelToken: started.cancelToken,
+              baseBranch: started.run.baseBranch,
+              stackId: started.run.stackId,
+              parentRunId: started.run.parentRunId,
+              parentIssueNumber: started.run.parentIssueNumber,
+            ),
+            _loadHistoryCmd(),
+            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
+          ]),
+        );
+
+      case 'M':
+        final run = focusedRun;
+        if (run != null &&
+            run.outcome == RunOutcome.awaitingApproval &&
+            !isBusy) {
+          return (
+            copyWith(
+              isBusy: true,
+              statusLine: 'Merging stack containing #${run.issueNumber}...',
+            ),
+            _mergeStackCmd(run),
+          );
+        }
+        return (this, null);
+
       case 'm':
         final run = focusedRun;
         if (run != null &&
@@ -2016,10 +2129,92 @@ final class FoundryTuiModel extends Model {
   (Model, Cmd?) _startRunForSelected() {
     final issue = selectedIssue;
     if (issue == null) return (this, null);
-    final result = scheduler.enqueue(
-      issue,
-      repo: resolvedRepo.isNotEmpty ? resolvedRepo : repo,
-    );
+
+    int? parentIssueNum;
+    try {
+      parentIssueNum = parseSingleBlockedBy(
+        issue.body,
+        issueNumber: issue.number,
+      );
+    } on StackDependencyException catch (e) {
+      return (copyWith(statusLine: e.message), null);
+    }
+
+    final targetRepo = resolvedRepo.isNotEmpty ? resolvedRepo : repo;
+    final EnqueueResult result;
+    if (parentIssueNum != null) {
+      final existingParentRun = historyRuns
+          .where((r) => r.issueNumber == parentIssueNum)
+          .firstOrNull;
+      if (existingParentRun != null &&
+          (existingParentRun.outcome == RunOutcome.queued ||
+              existingParentRun.outcome == RunOutcome.running ||
+              existingParentRun.outcome == RunOutcome.awaitingApproval ||
+              existingParentRun.outcome == RunOutcome.awaitingInput ||
+              existingParentRun.outcome == RunOutcome.changesRequested)) {
+        final stackResults = scheduler.enqueueStack(
+          [issue],
+          repo: targetRepo,
+          initialParent: existingParentRun,
+        );
+        result = stackResults.first;
+      } else {
+        final parentIssue =
+            issues.where((i) => i.number == parentIssueNum).firstOrNull;
+        if (parentIssue != null) {
+          final chain = <GitHubIssue>[parentIssue, issue];
+          final stackResults = scheduler.enqueueStack(chain, repo: targetRepo);
+          final firstStarted =
+              stackResults.where((r) => r.wasStarted).firstOrNull;
+          if (firstStarted != null) {
+            final startIssue = chain.firstWhere(
+              (i) => i.number == firstStarted.run.issueNumber,
+            );
+            final queue = <RunEvent>[];
+            final nextQueues = Map<String, List<RunEvent>>.from(runEventQueues)
+              ..[firstStarted.run.runId] = queue;
+            final orderLabel = chain.map((i) => '#${i.number}').join(' -> ');
+            return (
+              copyWith(
+                isBusy: true,
+                activeRun: firstStarted.run,
+                activeRunCancelToken: firstStarted.cancelToken,
+                chatFocused: false,
+                liveLogs: ['Auto-chained stack ($orderLabel)...'],
+                runLogs: _withRunLogs(
+                  firstStarted.run.runId,
+                  ['Auto-chained stack ($orderLabel)...'],
+                ),
+                logScrollOffset: 0,
+                runEventQueues: nextQueues,
+                eventQueue: queue,
+                statusLine: 'Auto-chained stack: $orderLabel...',
+              ),
+              batch([
+                _startRunCmd(
+                  startIssue,
+                  queue,
+                  runId: firstStarted.run.runId,
+                  cancelToken: firstStarted.cancelToken,
+                  baseBranch: firstStarted.run.baseBranch,
+                  stackId: firstStarted.run.stackId,
+                  parentRunId: firstStarted.run.parentRunId,
+                  parentIssueNumber: firstStarted.run.parentIssueNumber,
+                ),
+                _loadHistoryCmd(),
+                tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
+              ]),
+            );
+          }
+          result = stackResults.last;
+        } else {
+          result = scheduler.enqueue(issue, repo: targetRepo);
+        }
+      }
+    } else {
+      result = scheduler.enqueue(issue, repo: targetRepo);
+    }
+
     if (!result.wasStarted) {
       return (
         copyWith(
@@ -2052,6 +2247,10 @@ final class FoundryTuiModel extends Model {
           queue,
           runId: result.run.runId,
           cancelToken: result.cancelToken,
+          baseBranch: result.run.baseBranch,
+          stackId: result.run.stackId,
+          parentRunId: result.run.parentRunId,
+          parentIssueNumber: result.run.parentIssueNumber,
         ),
         _loadHistoryCmd(),
         tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
@@ -2802,6 +3001,10 @@ final class FoundryTuiModel extends Model {
     String? runId,
     RunCancelToken? cancelToken,
     FactoryRun? resumeFrom,
+    String? baseBranch,
+    String? stackId,
+    String? parentRunId,
+    int? parentIssueNumber,
   }) =>
       () async {
         try {
@@ -2809,6 +3012,10 @@ final class FoundryTuiModel extends Model {
             issue,
             repo: resolvedRepo,
             runId: runId,
+            baseBranch: baseBranch,
+            stackId: stackId,
+            parentRunId: parentRunId,
+            parentIssueNumber: parentIssueNumber,
             onEvent: queue.add,
             cancelToken: cancelToken,
             resumeFrom: resumeFrom,
@@ -2881,6 +3088,18 @@ final class FoundryTuiModel extends Model {
         try {
           await engine.cleanRun(run);
           return _IssueActionDoneMsg('Cleaned worktree for ${run.runId}.');
+        } catch (e) {
+          return _ErrorMsg(e.toString());
+        }
+      };
+
+  Cmd _mergeStackCmd(FactoryRun run) => () async {
+        try {
+          await engine.mergeStack(
+            run,
+            mergeMethod: engine.config.mergeMethod.value,
+          );
+          return _MergeDoneMsg(run);
         } catch (e) {
           return _ErrorMsg(e.toString());
         }
@@ -3625,7 +3844,7 @@ final class FoundryTuiModel extends Model {
 
     addLine(
       _styledPad(
-        '[a] Approve  [m] Approve & Merge  [x] Request Changes',
+        '[a] Approve  [m] Approve & Merge  [M] Merge Stack  [x] Request Changes',
         w,
         _Palette.accent,
       ),

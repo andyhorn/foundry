@@ -115,6 +115,43 @@ class WorktreeManager {
     }
   }
 
+  /// Pushes [branch] to origin with `--force-with-lease`.
+  Future<void> pushForceWithLease(String worktreePath, String branch) async {
+    final res = await _git(
+      ['push', '--force-with-lease', '-u', 'origin', branch],
+      cwd: worktreePath,
+    );
+    if (res.exitCode != 0) {
+      throw WorktreeException(
+        'git push --force-with-lease failed for $branch: ${res.stderr}',
+      );
+    }
+  }
+
+  /// Rebases [branch] onto [newBase] inside [worktreePath].
+  ///
+  /// When [oldBase] is provided, runs `git rebase --onto <newBase> <oldBase> <branch>`
+  /// to cleanly drop commits already merged/squashed into [newBase]. On conflict,
+  /// aborts the rebase cleanly and throws a [WorktreeException] with instructions.
+  Future<void> rebaseOnto(
+    String worktreePath, {
+    required String branch,
+    required String newBase,
+    String? oldBase,
+  }) async {
+    final args = (oldBase != null && oldBase.isNotEmpty)
+        ? ['rebase', '--onto', newBase, oldBase, branch]
+        : ['rebase', newBase, branch];
+    final res = await _git(args, cwd: worktreePath);
+    if (res.exitCode != 0) {
+      await _git(['rebase', '--abort'], cwd: worktreePath);
+      throw WorktreeException(
+        'Rebase conflict rebasing $branch onto $newBase. '
+        'Resolve manually in $worktreePath (git ${args.join(' ')}) and retry.',
+      );
+    }
+  }
+
   /// Removes a worktree (does not delete branch unless requested).
   Future<void> remove(String worktreePath) async {
     await _git(['worktree', 'remove', '--force', worktreePath], cwd: repoPath);

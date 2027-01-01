@@ -7,7 +7,10 @@ import '../config/foundry_config.dart';
 import '../engine/agent_graph.dart';
 import '../engine/agent_role.dart';
 import '../engine/notifier.dart';
+import '../engine/run_scheduler.dart';
 import '../engine/run_store.dart';
+import '../engine/stack_dependencies.dart';
+import '../models/issue.dart';
 import '../github/github_client.dart';
 import '../llm/llm_client.dart';
 import '../llm/lm_studio_client.dart';
@@ -36,6 +39,7 @@ class FoundryCli {
       ..addFlag('comment', negatable: false, help: 'Post triage comment to GitHub.')
       ..addFlag('label', negatable: false, help: 'Apply suggested labels on GitHub.');
     parser.addCommand('run');
+    parser.addCommand('stack');
     parser.addCommand('reply');
     parser.addCommand('status');
     parser.addCommand('approve')
@@ -48,6 +52,11 @@ class FoundryCli {
         'merge',
         negatable: false,
         help: 'Merge opened PR(s) via `gh pr merge` after approving.',
+      )
+      ..addFlag(
+        'merge-stack',
+        negatable: false,
+        help: 'Merge the entire stack containing <run-id> bottom-up.',
       )
       ..addOption(
         'merge-method',
@@ -139,6 +148,7 @@ class FoundryCli {
         'issues' => await _cmdIssues(github, repo),
         'triage' => await _cmdTriage(engine, github, repo, command),
         'run' => await _cmdRun(engine, github, repo, command),
+        'stack' => await _cmdStack(engine, github, repo, command),
         'reply' => await _cmdReply(engine, github, repo, repoPath, command),
         'status' => _cmdStatus(repoPath, command),
         'approve' => await _cmdApprove(engine, repoPath, command),
@@ -289,6 +299,82 @@ class FoundryCli {
     return run.outcome == RunOutcome.awaitingApproval ? 0 : 2;
   }
 
+  Future<int> _cmdStack(
+    AgentGraphEngine engine,
+    GitHubClient github,
+    String? repo,
+    ArgResults cmd,
+  ) async {
+    if (cmd.rest.length < 2) {
+      stderr.writeln('Usage: foundry stack <issue#> <issue#> [...]');
+      return 64;
+    }
+    final numbers = <int>[];
+    for (final raw in cmd.rest) {
+      final parsed = int.tryParse(raw.replaceFirst('#', ''));
+      if (parsed == null || parsed <= 0) {
+        stderr.writeln('Invalid issue number: $raw');
+        return 64;
+      }
+      if (!numbers.contains(parsed)) numbers.add(parsed);
+    }
+
+    final issues = <GitHubIssue>[];
+    for (final n in numbers) {
+      issues.add(await github.getIssue(n, repo: repo));
+    }
+    // Validate linear `Blocked by:` rules up front.
+    for (final issue in issues) {
+      parseSingleBlockedBy(issue.body, issueNumber: issue.number);
+    }
+
+    final scheduler = RunScheduler(
+      engine: engine,
+      maxConcurrentRuns: () => 1,
+    );
+    final results = scheduler.enqueueStack(issues, repo: repo);
+    final stackId = results.first.run.stackId ?? '(stack)';
+    final order = issues.map((i) => '#${i.number}').join(' -> ');
+    stdout.writeln('Stack $stackId: $order');
+    for (final res in results) {
+      stdout.writeln('  #${res.run.issueNumber}: ${res.run.runId} (${res.status.name})');
+    }
+
+    // Drive eligible runs in order.
+    var active = results.where((r) => r.wasStarted).map((r) => r.run).toList();
+    while (active.isNotEmpty) {
+      final current = active.removeAt(0);
+      final issue = issues.firstWhere((i) => i.number == current.issueNumber);
+      final completed = await engine.run(
+        issue,
+        repo: repo,
+        runId: current.runId,
+        baseBranch: current.baseBranch,
+        stackId: current.stackId,
+        parentRunId: current.parentRunId,
+        parentIssueNumber: current.parentIssueNumber,
+        onEvent: (event) {
+          if (event is LogEvent) stdout.writeln(event.message);
+        },
+      );
+      if (engine.dryRun) {
+        engine.runStore.save(completed);
+      }
+      scheduler.markFinished(current.runId);
+      stdout.writeln('Completed ${completed.runId}: ${completed.outcome.name}');
+      if (completed.outcome != RunOutcome.awaitingApproval &&
+          completed.outcome != RunOutcome.approved) {
+        stdout.writeln(
+          'Stopping stack dispatch; downstream runs remain queued until ${completed.runId} is resumed.',
+        );
+        return completed.outcome == RunOutcome.awaitingInput ? 0 : 1;
+      }
+      final next = scheduler.nextToDispatch();
+      active = next.map((l) => l.run).toList();
+    }
+    return 0;
+  }
+
   Future<int> _cmdReply(
     AgentGraphEngine engine,
     GitHubClient github,
@@ -393,6 +479,16 @@ class FoundryCli {
     }
     if (cmd.flag('reject')) {
       engine.rejectRun(run, note: 'Changes requested via CLI.');
+    } else if (cmd.flag('merge-stack')) {
+      final merged = await engine.mergeStack(
+        run,
+        mergeMethod: cmd.option('merge-method') ?? 'squash',
+        deleteBranch: cmd.flag('delete-branch'),
+      );
+      stdout.writeln(
+        'Merged stack (${merged.length} run(s)): ${merged.map((r) => r.runId).join(', ')}',
+      );
+      return 0;
     } else {
       await engine.approveRun(
         run,
@@ -647,9 +743,10 @@ Commands:
   issues                    List open GitHub issues
   triage <issue#>           Triage an issue (--comment, --label)
   run <issue#>              Run the full agent graph for an issue
+  stack <issue#> <issue#>   Run an ordered linear stack of issues (main <- #1 <- #2)
   reply <run-id> "<answer>" Answer a paused run's question and resume it
   status [run-id]           Show recorded runs or details for one run
-  approve <run-id>          Approve (--merge, --cleanup) or --reject a run
+  approve <run-id>          Approve (--merge, --merge-stack, --cleanup) or --reject a run
   clean <run-id>            Remove a run's worktree (--delete-branch)
   models                    List models available from LM Studio
   doctor                    Check gh auth, LM Studio, JSON mode & tool calling

@@ -86,6 +86,12 @@ abstract class GitHubClient {
     String? repo,
   });
 
+  Future<void> updatePullRequestBase(
+    int number, {
+    required String baseBranch,
+    String? repo,
+  });
+
   Future<void> mergePullRequest(
     int number, {
     String? repo,
@@ -384,6 +390,30 @@ class GhCliGitHubClient implements GitHubClient {
     ]);
   }
 
+  /// Builds the `gh pr edit --base` CLI argument list.
+  static List<String> buildUpdatePrBaseArgs(
+    int number, {
+    required String baseBranch,
+    String? repo,
+  }) =>
+      [
+        'pr',
+        'edit',
+        number.toString(),
+        '--base',
+        baseBranch,
+        if (repo != null && repo.isNotEmpty) ...['--repo', repo],
+      ];
+
+  @override
+  Future<void> updatePullRequestBase(
+    int number, {
+    required String baseBranch,
+    String? repo,
+  }) async {
+    await _gh(buildUpdatePrBaseArgs(number, baseBranch: baseBranch, repo: repo));
+  }
+
   @override
   Future<void> mergePullRequest(
     int number, {
@@ -634,6 +664,21 @@ class MockGitHubClient implements GitHubClient {
     String? repo,
   }) async {
     prComments.add((number, body));
+  }
+
+  final List<(int, String)> prBaseUpdates = [];
+
+  @override
+  Future<void> updatePullRequestBase(
+    int number, {
+    required String baseBranch,
+    String? repo,
+  }) async {
+    prBaseUpdates.add((number, baseBranch));
+    final idx = openedPrs.indexWhere((pr) => pr.number == number);
+    if (idx != -1) {
+      openedPrs[idx] = openedPrs[idx].copyWith(baseBranch: baseBranch);
+    }
   }
 
   @override
