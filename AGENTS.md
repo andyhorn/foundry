@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues and specs are tracked as local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+Issues and specs are tracked as GitHub Issues in `andyhorn/foundry` via `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
