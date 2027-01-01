@@ -994,20 +994,42 @@ void main() {
         model.scheduler.markFinished(id);
       }
 
-      // Select running -> x cancels token and stops run.
-      final token = RunCancelToken();
+      // Select running -> x signals the scheduler-registered token only;
+      // the engine finalises the run, so the persisted outcome stays
+      // running until then. Enqueue a fresh run through the scheduler so
+      // its token is registered, then focus it via the closed-runs list.
+      final started = model.scheduler.enqueue(
+        GitHubIssue(
+          number: 42,
+          title: running.issueTitle,
+          body: '',
+          state: 'open',
+          labels: const [],
+          url: '',
+        ),
+      );
+      expect(started.wasStarted, isTrue);
+      final schedulerToken = started.cancelToken!;
       model = model.copyWith(
         isBusy: true,
-        activeRun: running,
-        activeRunCancelToken: token,
-        closedRunIndex: 0,
+        activeRun: started.run,
+        activeRunCancelToken: schedulerToken,
+        historyRuns: [...model.historyRuns, started.run],
       );
+      // Focus the freshly enqueued run in the closed-runs list (its index
+      // is computed from the projected list, not historyRuns.length).
+      model = model.copyWith(
+        closedRunIndex: model
+            .closedRuns
+            .indexWhere((r) => r.runId == started.run.runId),
+      );
+      expect(model.focusedRun?.runId, started.run.runId);
       final (stopped, _) = model.update(charKey('x'));
       model = stopped as FoundryTuiModel;
-      expect(token.isCancelled, isTrue);
-      expect(model.isBusy, isFalse);
-      expect(running.outcome, RunOutcome.held);
-      expect(running.reason, 'cancelled-by-user');
+      expect(schedulerToken.isCancelled, isTrue);
+      expect(model.isBusy, isTrue);
+      expect(model.engine.runStore.load(started.run.runId)?.outcome,
+          RunOutcome.running);
 
       // Esc returns to open Issues.
       final (back, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
@@ -3694,6 +3716,77 @@ void main() {
       expect(model.issueFormMode, IssueFormMode.none);
       expect(model.chatFocused, isFalse);
     });
+
+    test('failed dispatch rolls run back to queued and releases slot', () async {
+      final tempDir = Directory.systemTemp.createTempSync('foundry_tui_test_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+      final github = MockGitHubClient(
+        issues: const [
+          GitHubIssue(
+            number: 1,
+            title: 'First issue',
+            body: 'Body 1',
+            state: 'OPEN',
+          ),
+        ],
+      );
+      final engine = _ThrowingEngine(
+        config: const FoundryConfig(maxConcurrentRuns: 1),
+        llm: MockLlmClient(),
+        github: github,
+        repoPath: tempDir.path,
+        dryRun: true,
+      );
+      final scheduler = RunScheduler(engine: engine);
+      final model = FoundryTuiModel(
+        engine: engine,
+        github: github,
+        scheduler: scheduler,
+        mockMode: true,
+        issues: const [
+          GitHubIssue(
+            number: 1,
+            title: 'First issue',
+            body: 'Body 1',
+            state: 'OPEN',
+          ),
+        ],
+        historyRuns: const [],
+        resolvedRepo: 'example/foundry-demo',
+      );
+
+      // Press r to start #1: enqueue reserves a slot and persists the
+      // run as running, then the launch command awaits engine.run.
+      final (started, cmd) = model.update(charKey('r'));
+      final startedModel = started as FoundryTuiModel;
+      expect(startedModel.isBusy, isTrue);
+      expect(scheduler.activeCount, 1);
+      final runId = startedModel.activeRun!.runId;
+      expect(engine.runStore.load(runId)?.outcome, RunOutcome.running);
+      expect(cmd, isNotNull);
+
+      // engine.run throws asynchronously (preflight-style failure, no
+      // progress). The launch helper must roll the run back to queued and
+      // release the slot instead of leaving it persisted as running.
+      // Enter returns a batch, so run its children (the launch command is
+      // the first) rather than awaiting the BatchMsg wrapper alone.
+      final batchResult = await cmd!();
+      expect(batchResult, isA<BatchMsg>());
+      final launchMsg = await (batchResult as BatchMsg).cmds.first();
+      expect(launchMsg.runtimeType.toString(), '_DispatchRolledBackMsg');
+      expect(engine.runStore.load(runId)?.outcome, RunOutcome.queued);
+      expect(scheduler.activeCount, 0);
+      expect(scheduler.cancelTokenFor(runId), isNull);
+
+      // The run is re-dispatchable via nextToDispatch.
+      final launches = scheduler.nextToDispatch();
+      expect(launches, hasLength(1));
+      expect(launches.first.run.runId, runId);
+    });
   });
 }
 
@@ -3725,6 +3818,34 @@ final class _WheelProbeModel extends Model {
 
   @override
   View view() => newView('probe $index');
+}
+
+/// Engine whose [run] fails asynchronously before making any progress,
+/// simulating a preflight/verify throw in the TUI dispatch path.
+class _ThrowingEngine extends AgentGraphEngine {
+  _ThrowingEngine({
+    required super.config,
+    required super.llm,
+    required super.github,
+    required super.repoPath,
+    super.dryRun,
+  });
+
+  @override
+  Future<FactoryRun> run(
+    GitHubIssue issue, {
+    String? repo,
+    String? runId,
+    String? baseBranch,
+    String? stackId,
+    String? parentRunId,
+    int? parentIssueNumber,
+    void Function(RunEvent event)? onEvent,
+    RunCancelToken? cancelToken,
+    FactoryRun? resumeFrom,
+  }) async {
+    throw StateError('Cannot start run: verify not configured.');
+  }
 }
 
 Future<Msg> _firstMatchingMsg(Cmd cmd) async {

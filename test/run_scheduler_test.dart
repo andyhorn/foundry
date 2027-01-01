@@ -273,6 +273,257 @@ void main() {
     expect(runStore.load('queued-run-2')?.outcome, RunOutcome.queued);
   });
 
+  test('cancel stops orphaned persisted running run with no token', () {
+    final orphan = FactoryRun(
+      runId: 'orphan-1',
+      repo: 'owner/repo',
+      issueNumber: 42,
+      issueTitle: 'Orphaned',
+      branch: 'foundry/orphan-1',
+      baseBranch: 'main',
+      worktreePath: '',
+      startedAt: DateTime(2026, 1, 1),
+      outcome: RunOutcome.running,
+    );
+    runStore.save(orphan);
+
+    // Fresh scheduler: no reservation, no cancel token.
+    final scheduler = RunScheduler(engine: engine);
+    expect(scheduler.cancel('orphan-1'), isTrue);
+
+    final loaded = runStore.load('orphan-1')!;
+    expect(loaded.outcome, RunOutcome.held);
+    expect(loaded.reason, 'cancelled-by-user');
+    expect(loaded.completedAt, isNotNull);
+    expect(loaded.currentNode, isNull);
+    expect(
+      loaded.nodeStatuses.values,
+      isNot(contains(NodeStatus.running)),
+    );
+    expect(
+      loaded.logs.where((l) => l.contains('✗ Cancelled by user.')),
+      hasLength(1),
+    );
+    expect(scheduler.activeCount, 0);
+  });
+
+  test('cancel stops mid-node orphan, demoting running nodes', () {
+    final orphan = FactoryRun(
+      runId: 'orphan-mid-node',
+      repo: 'owner/repo',
+      issueNumber: 43,
+      issueTitle: 'Mid-node orphan',
+      branch: 'foundry/orphan-mid-node',
+      baseBranch: 'main',
+      worktreePath: '',
+      startedAt: DateTime(2026, 1, 1),
+      outcome: RunOutcome.running,
+      currentNode: GraphNode.build,
+      nodeStatuses: {
+        GraphNode.issueReview: NodeStatus.passed,
+        GraphNode.plan: NodeStatus.passed,
+        GraphNode.build: NodeStatus.running,
+        GraphNode.verify: NodeStatus.pending,
+      },
+      planLoops: 1,
+    );
+    runStore.save(orphan);
+
+    final scheduler = RunScheduler(engine: engine);
+    expect(scheduler.cancel('orphan-mid-node'), isTrue);
+
+    final loaded = runStore.load('orphan-mid-node')!;
+    expect(loaded.outcome, RunOutcome.held);
+    expect(loaded.reason, 'cancelled-by-user');
+    expect(loaded.currentNode, isNull);
+    expect(loaded.nodeStatuses[GraphNode.build], NodeStatus.failed);
+    expect(loaded.nodeStatuses[GraphNode.issueReview], NodeStatus.passed);
+    expect(loaded.nodeStatuses[GraphNode.plan], NodeStatus.passed);
+    expect(loaded.nodeStatuses[GraphNode.verify], NodeStatus.pending);
+    expect(loaded.planLoops, 1);
+    expect(
+      loaded.logs.where((l) => l.contains('✗ Cancelled by user.')),
+      hasLength(1),
+    );
+  });
+
+  test('cancel with active token signals only, leaving persisted run running',
+      () {
+    final scheduler = RunScheduler(engine: engine);
+    final started = scheduler.enqueue(_issue(1));
+    expect(started.wasStarted, isTrue);
+
+    expect(scheduler.cancel(started.run.runId), isTrue);
+    expect(started.cancelToken!.isCancelled, isTrue);
+    expect(runStore.load(started.run.runId)?.outcome, RunOutcome.running);
+    expect(scheduler.activeCount, 1);
+  });
+
+  test('cancel of token-less reservation releases slot and allows re-enqueue',
+      () {
+    final scheduler = RunScheduler(engine: engine);
+    final started = scheduler.enqueue(_issue(1));
+    expect(started.wasStarted, isTrue);
+    expect(scheduler.activeCount, 1);
+
+    scheduler.dropCancelTokenForTest(started.run.runId);
+    expect(scheduler.cancelTokenFor(started.run.runId), isNull);
+    expect(scheduler.activeCount, 1);
+
+    expect(scheduler.cancel(started.run.runId), isTrue);
+    expect(runStore.load(started.run.runId)?.outcome, RunOutcome.held);
+    expect(scheduler.activeCount, 0);
+    expect(scheduler.isIssueActiveOrQueued(1), isFalse);
+
+    // maxConcurrentRuns: 1 — a leaked slot or _activeIssues entry would
+    // queue or report this as a duplicate instead of starting.
+    final again = scheduler.enqueue(_issue(1));
+    expect(again.wasStarted, isTrue);
+    expect(scheduler.activeCount, 1);
+  });
+
+  test('cancel of terminal, paused, or unknown runs returns false unmutated',
+      () {
+    final outcomes = [
+      RunOutcome.held,
+      RunOutcome.failed,
+      RunOutcome.approved,
+      RunOutcome.changesRequested,
+      RunOutcome.awaitingInput,
+      RunOutcome.awaitingApproval,
+    ];
+    final scheduler = RunScheduler(engine: engine);
+    for (var i = 0; i < outcomes.length; i++) {
+      final run = FactoryRun(
+        runId: 'terminal-$i',
+        repo: 'owner/repo',
+        issueNumber: 100 + i,
+        issueTitle: 'Terminal $i',
+        branch: 'foundry/terminal-$i',
+        baseBranch: 'main',
+        worktreePath: '',
+        startedAt: DateTime(2026, 1, 1),
+        outcome: outcomes[i],
+        reason: 'some-reason',
+        completedAt: DateTime(2026, 1, 2),
+      );
+      run.log('pre-existing log');
+      runStore.save(run);
+      final before = runStore.load(run.runId)!.toJson();
+
+      expect(scheduler.cancel(run.runId), isFalse, reason: outcomes[i].name);
+      expect(runStore.load(run.runId)!.toJson(), before);
+    }
+    expect(scheduler.cancel('no-such-run'), isFalse);
+  });
+
+  test('rollbackDispatch reverts fresh started run to queued', () {
+    final scheduler = RunScheduler(engine: engine);
+    final started = scheduler.enqueue(_issue(1));
+    expect(started.wasStarted, isTrue);
+    expect(scheduler.activeCount, 1);
+
+    expect(scheduler.rollbackDispatch(started.run.runId), isTrue);
+    expect(runStore.load(started.run.runId)?.outcome, RunOutcome.queued);
+    expect(scheduler.activeCount, 0);
+    expect(scheduler.cancelTokenFor(started.run.runId), isNull);
+    expect(scheduler.isIssueActiveOrQueued(1), isTrue);
+
+    final launches = scheduler.nextToDispatch();
+    expect(launches, hasLength(1));
+    expect(launches.first.run.runId, started.run.runId);
+    expect(scheduler.activeCount, 1);
+  });
+
+  test('rollbackDispatch preserves resume checkpoints', () {
+    final resumeFrom = FactoryRun(
+      runId: 'resume-1',
+      repo: 'owner/repo',
+      issueNumber: 7,
+      issueTitle: 'Resume me',
+      branch: 'foundry/resume-1',
+      baseBranch: 'main',
+      worktreePath: '',
+      startedAt: DateTime(2026, 1, 1),
+      outcome: RunOutcome.failed,
+      currentNode: GraphNode.plan,
+      nodeStatuses: {
+        GraphNode.issueReview: NodeStatus.passed,
+        GraphNode.plan: NodeStatus.pending,
+        GraphNode.build: NodeStatus.pending,
+      },
+      issueBrief: const IssueBrief(
+        summary: 'Brief',
+        inScope: ['thing'],
+        acceptanceCriteria: ['works'],
+      ),
+      planLoops: 2,
+      buildLoops: 1,
+    );
+    runStore.save(resumeFrom);
+
+    final scheduler = RunScheduler(engine: engine);
+    final started = scheduler.enqueue(_issue(7), resumeFrom: resumeFrom);
+    expect(started.wasStarted, isTrue);
+    expect(started.run.runId, 'resume-1');
+
+    expect(scheduler.rollbackDispatch('resume-1'), isTrue);
+    final loaded = runStore.load('resume-1')!;
+    expect(loaded.outcome, RunOutcome.queued);
+    expect(loaded.currentNode, GraphNode.plan);
+    expect(loaded.planLoops, 2);
+    expect(loaded.buildLoops, 1);
+    expect(loaded.issueBrief?.summary, 'Brief');
+    expect(loaded.nodeStatuses[GraphNode.issueReview], NodeStatus.passed);
+    expect(loaded.nodeStatuses[GraphNode.plan], NodeStatus.pending);
+    expect(scheduler.activeCount, 0);
+
+    final launches = scheduler.nextToDispatch();
+    expect(launches, hasLength(1));
+    expect(launches.first.isResume, isTrue);
+    expect(launches.first.run.runId, 'resume-1');
+  });
+
+  test('rollbackDispatch refuses progressed runs and leaves slot intact', () {
+    final scheduler = RunScheduler(engine: engine);
+    final started = scheduler.enqueue(_issue(1));
+    expect(started.wasStarted, isTrue);
+
+    final progressed = runStore.load(started.run.runId)!;
+    progressed.currentNode = GraphNode.issueReview;
+    progressed.nodeStatuses[GraphNode.issueReview] = NodeStatus.running;
+    progressed.log('▶ Issue Review');
+    runStore.save(progressed);
+    final before = runStore.load(started.run.runId)!.toJson();
+
+    expect(scheduler.rollbackDispatch(started.run.runId), isFalse);
+    expect(runStore.load(started.run.runId)?.outcome, RunOutcome.running);
+    expect(scheduler.activeCount, 1);
+    expect(started.cancelToken!.isCancelled, isFalse);
+    expect(runStore.load(started.run.runId)!.toJson(), before);
+  });
+
+  test('rollbackDispatch refuses terminal and unknown runs', () {
+    final scheduler = RunScheduler(engine: engine);
+    final held = FactoryRun(
+      runId: 'held-1',
+      repo: 'owner/repo',
+      issueNumber: 9,
+      issueTitle: 'Held',
+      branch: 'foundry/held-1',
+      baseBranch: 'main',
+      worktreePath: '',
+      startedAt: DateTime(2026, 1, 1),
+      outcome: RunOutcome.held,
+    );
+    runStore.save(held);
+    final before = runStore.load('held-1')!.toJson();
+
+    expect(scheduler.rollbackDispatch('held-1'), isFalse);
+    expect(runStore.load('held-1')!.toJson(), before);
+    expect(scheduler.rollbackDispatch('no-such-run'), isFalse);
+  });
+
   test('persistSettings stores max_concurrent_runs', () {
     final cfgPath = p.join(tempDir.path, 'foundry.yaml');
     FoundryConfig.persistSettings(

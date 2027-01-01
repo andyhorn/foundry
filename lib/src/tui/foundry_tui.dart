@@ -130,6 +130,15 @@ final class _ErrorMsg extends Msg {
   final String message;
 }
 
+/// A reserved run whose dispatch failed or was dropped before `engine.run`
+/// made progress. The scheduler has already reverted it to queued and
+/// released its slot; the model just surfaces the error.
+final class _DispatchRolledBackMsg extends Msg {
+  const _DispatchRolledBackMsg(this.runId, this.message);
+  final String runId;
+  final String message;
+}
+
 final class _RunTickMsg extends Msg {
   const _RunTickMsg();
 }
@@ -1070,15 +1079,12 @@ final class FoundryTuiModel extends Model {
         final stopId = reply.stopRunId;
         if (stopId != null) {
           final cancelled = scheduler.cancel(stopId);
-          if (!cancelled &&
-              activeRunCancelToken != null &&
-              (activeRun == null || activeRun!.runId == stopId)) {
-            activeRunCancelToken!.cancel();
-          }
           nextModel = nextModel.copyWith(
             isBusy: scheduler.activeCount > 0,
             clearCancelToken: scheduler.activeCount == 0,
-            statusLine: 'Stopped run $stopId.',
+            statusLine: cancelled
+                ? 'Stopped run $stopId.'
+                : 'Could not stop run $stopId.',
           );
           followUps.add(_loadHistoryCmd());
         }
@@ -1122,8 +1128,8 @@ final class FoundryTuiModel extends Model {
               statusLine: result.message ?? 'Starting #$retryNum...',
             );
             followUps.add(
-              _startRunForIssueNumberCmd(
-                retryNum,
+              _launchRunCmd(
+                cachedIssue,
                 queue,
                 runId: result.run.runId,
                 cancelToken: result.cancelToken,
@@ -1203,6 +1209,16 @@ final class FoundryTuiModel extends Model {
             statusLine: 'Error: $message',
           ),
           null,
+        );
+
+      case _DispatchRolledBackMsg(:final message):
+        return (
+          copyWith(
+            isBusy: scheduler.activeCount > 0,
+            clearCancelToken: scheduler.activeCount == 0,
+            statusLine: 'Error: $message',
+          ),
+          _loadHistoryCmd(),
         );
 
       case KeyPressMsg():
@@ -1736,7 +1752,7 @@ final class FoundryTuiModel extends Model {
           nextQueues = Map<String, List<RunEvent>>.from(runEventQueues)
             ..[enq.run.runId] = queue;
           followUps.add(
-            _startRunCmd(
+            _launchRunCmd(
               focusedIssue,
               queue,
               runId: enq.run.runId,
@@ -2299,7 +2315,7 @@ final class FoundryTuiModel extends Model {
             statusLine: 'Running stack: $orderLabel...',
           ),
           batch([
-            _startRunCmd(
+            _launchRunCmd(
               firstIssue,
               queue,
               runId: started.run.runId,
@@ -2364,14 +2380,13 @@ final class FoundryTuiModel extends Model {
         if (run != null && run.outcome == RunOutcome.running) {
           final cancelledByScheduler = scheduler.cancel(run.runId);
           if (!cancelledByScheduler) {
-            final isInFlight = activeRunCancelToken != null &&
-                (activeRun == null ||
-                    activeRun!.runId == run.runId ||
-                    activeRun!.runId == 'pending');
-            if (isInFlight) {
-              activeRunCancelToken!.cancel();
-            }
-            engine.stopRun(run);
+            return (
+              copyWith(
+                statusLine:
+                    'Could not stop #${run.issueNumber} (${run.runId}).',
+              ),
+              null,
+            );
           }
           final stillActive = scheduler.activeCount > 0;
           const cancelMsg = '✗ Cancelled by user.';
@@ -2424,9 +2439,21 @@ final class FoundryTuiModel extends Model {
     for (final launch in launches) {
       final queue = <RunEvent>[];
       nextQueues[launch.run.runId] = queue;
+      final cached = issues
+          .where((i) => i.number == launch.run.issueNumber)
+          .firstOrNull;
+      final issue = cached ??
+          GitHubIssue(
+            number: launch.run.issueNumber,
+            title: launch.run.issueTitle,
+            body: '',
+            state: 'open',
+            labels: const [],
+            url: '',
+          );
       cmds.add(
-        _startRunForIssueNumberCmd(
-          launch.run.issueNumber,
+        _launchRunCmd(
+          issue,
           queue,
           runId: launch.run.runId,
           cancelToken: launch.cancelToken,
@@ -2532,8 +2559,8 @@ final class FoundryTuiModel extends Model {
         statusLine: '$label factory graph for #${run.issueNumber}...',
       ),
       batch([
-        _startRunForIssueNumberCmd(
-          run.issueNumber,
+        _launchRunCmd(
+          issue,
           queue,
           runId: result.run.runId,
           cancelToken: result.cancelToken,
@@ -2609,7 +2636,7 @@ final class FoundryTuiModel extends Model {
                 statusLine: 'Auto-chained stack: $orderLabel...',
               ),
               batch([
-                _startRunCmd(
+                _launchRunCmd(
                   startIssue,
                   queue,
                   runId: firstStarted.run.runId,
@@ -2660,7 +2687,7 @@ final class FoundryTuiModel extends Model {
         statusLine: 'Running factory graph for #${issue.number}...',
       ),
       batch([
-        _startRunCmd(
+        _launchRunCmd(
           issue,
           queue,
           runId: result.run.runId,
@@ -3411,7 +3438,15 @@ final class FoundryTuiModel extends Model {
         }
       };
 
-  Cmd _startRunCmd(
+  /// Single dispatch path for every reserved run (enqueue-started and
+  /// [ScheduledLaunch] alike).
+  ///
+  /// On success the run finalises itself via [RunFinishedEvent], which
+  /// releases the slot. On error, [RunScheduler.rollbackDispatch] reverts a
+  /// no-progress run to queued and releases its slot; if the run already
+  /// made progress (or is terminal), the slot is released via
+  /// [RunScheduler.markFinished] and the error is surfaced instead.
+  Cmd _launchRunCmd(
     GitHubIssue issue,
     List<RunEvent> queue, {
     String? runId,
@@ -3438,34 +3473,10 @@ final class FoundryTuiModel extends Model {
           );
           return _RunEventMsg(RunFinishedEvent(runId: run.runId, run: run));
         } catch (e) {
-          return _ErrorMsg(e.toString());
-        }
-      };
-
-  Cmd _startRunForIssueNumberCmd(
-    int issueNumber,
-    List<RunEvent> queue, {
-    String? runId,
-    RunCancelToken? cancelToken,
-    FactoryRun? resumeFrom,
-  }) =>
-      () async {
-        try {
-          final targetRepo = resolvedRepo.isNotEmpty ? resolvedRepo : repo;
-          final cached =
-              issues.where((i) => i.number == issueNumber).firstOrNull;
-          final issue = cached ??
-              await github.getIssue(issueNumber, repo: targetRepo);
-          final run = await engine.run(
-            issue,
-            repo: targetRepo,
-            runId: runId,
-            onEvent: queue.add,
-            cancelToken: cancelToken,
-            resumeFrom: resumeFrom,
-          );
-          return _RunEventMsg(RunFinishedEvent(runId: run.runId, run: run));
-        } catch (e) {
+          if (runId != null && scheduler.rollbackDispatch(runId)) {
+            return _DispatchRolledBackMsg(runId, e.toString());
+          }
+          if (runId != null) scheduler.markFinished(runId);
           return _ErrorMsg(e.toString());
         }
       };
