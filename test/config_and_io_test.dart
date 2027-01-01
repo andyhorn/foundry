@@ -74,6 +74,72 @@ void main() {
         isNull,
       );
     });
+
+    test('loads inline and file-based prompts relative to config dir', () {
+      final tempDir = Directory.systemTemp.createTempSync('foundry-prompts-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final configDir = Directory('${tempDir.path}/cfg')..createSync();
+      final promptsDir = Directory('${configDir.path}/prompts')..createSync();
+      File('${promptsDir.path}/planner.md')
+          .writeAsStringSync('Custom planner prompt\n');
+      final configFile = File('${configDir.path}/foundry.yaml')
+        ..writeAsStringSync('''
+prompts:
+  builder: "Custom inline builder prompt"
+  planner:
+    file: prompts/planner.md
+  chat: |
+    Custom chat prompt
+''');
+
+      final loaded = FoundryConfig.load(
+        tempDir.path,
+        configPath: configFile.path,
+      );
+      expect(loaded.promptFor('builder'), 'Custom inline builder prompt');
+      expect(loaded.promptFor('planner'), 'Custom planner prompt\n');
+      expect(loaded.promptFor('chat'), 'Custom chat prompt\n');
+      expect(loaded.promptFor('triage'), isNull);
+    });
+
+    test('fails fast on invalid prompts config', () {
+      final tempDir = Directory.systemTemp.createTempSync('foundry-prompts-err-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      void expectLoadError(String yaml, String expectedMessage) {
+        File('${tempDir.path}/foundry.yaml').writeAsStringSync(yaml);
+        expect(
+          () => FoundryConfig.load(tempDir.path),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains(expectedMessage),
+            ),
+          ),
+        );
+      }
+
+      expectLoadError('prompts: "not a map"\n', 'Expected YAML map');
+      expectLoadError('prompts:\n  bogus_role: "hi"\n', 'Unknown agent role');
+      expectLoadError('prompts:\n  builder: "   "\n', 'cannot be empty');
+      expectLoadError('prompts:\n  builder: 123\n', 'Invalid prompt entry');
+      expectLoadError(
+        'prompts:\n  builder:\n    file: missing.md\n',
+        'does not exist',
+      );
+      expectLoadError(
+        'prompts:\n  builder:\n    file: foo.md\n    extra: true\n',
+        'must contain only',
+      );
+
+      File('${tempDir.path}/empty.md').writeAsStringSync('  \n\t ');
+      expectLoadError(
+        'prompts:\n  builder:\n    file: empty.md\n',
+        'is empty',
+      );
+    });
   });
 
   group('RunStore CRUD', () {

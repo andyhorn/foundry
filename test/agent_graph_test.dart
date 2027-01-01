@@ -465,5 +465,81 @@ void main() {
       expect(llm.calls.last.tools, isEmpty);
       expect(llm.calls.last.jsonMode, isTrue);
     });
+
+    test('replaces built-in role prompts and preserves AGENTS.md injection',
+        () async {
+      final tempDir = Directory.systemTemp.createTempSync('foundry-custom-p-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      const agentsMd = '# Repo Rule\nKeep edits minimal.\n';
+      File(p.join(tempDir.path, 'AGENTS.md')).writeAsStringSync(agentsMd);
+
+      final llm = _RecordingLlmClient(
+        handler: (role, messages, tools, jsonMode) async =>
+            switch (role) {
+          AgentRole.summarizer =>
+            const LlmResponse(content: 'Short summary.'),
+          AgentRole.triage => const LlmResponse(
+              content:
+                  '{"decision":"accept","summary":"ok","suggestedLabels":[],"questions":[],"complexity":"small"}',
+            ),
+          AgentRole.issueReviewer => const LlmResponse(
+              content:
+                  '{"summary":"ok","inScope":["a"],"outOfScope":[],"acceptanceCriteria":["AC-1"],"risks":[]}',
+            ),
+          AgentRole.planner => const LlmResponse(
+              content:
+                  '{"summary":"ok","slices":[{"id":"s1","title":"t","description":"d","files":[]}],"testStrategy":"t"}',
+            ),
+          AgentRole.planReviewer => const LlmResponse(
+              content: '{"approved":true,"summary":"ok","findings":[]}',
+            ),
+          AgentRole.builder => const LlmResponse(content: 'Built.'),
+          AgentRole.codeReviewer => const LlmResponse(
+              content: '{"approved":true,"summary":"ok","findings":[]}',
+            ),
+          AgentRole.prReviewer => const LlmResponse(
+              content: '{"approved":true,"summary":"ok","findings":[]}',
+            ),
+        },
+      );
+
+      final config = FoundryConfig(
+        prompts: {
+          for (final role in AgentRole.values)
+            role.key: 'CUSTOM_PROMPT_${role.key.toUpperCase()}',
+        },
+      );
+      final engine = AgentGraphEngine(
+        config: config,
+        llm: llm,
+        github: MockGitHubClient(),
+        repoPath: tempDir.path,
+        dryRun: true,
+      );
+
+      const issue = GitHubIssue(
+        number: 77,
+        title: 'Custom prompt test',
+        body: 'Verify prompt overrides',
+        state: 'OPEN',
+      );
+
+      await engine.summarizeIssue(issue);
+      await engine.triageIssue(issue);
+      await engine.run(issue);
+
+      for (final role in AgentRole.values) {
+        final call = llm.calls.firstWhere((c) => c.role == role);
+        final system = call.messages.first.content ?? '';
+        expect(system, startsWith('CUSTOM_PROMPT_${role.key.toUpperCase()}'));
+        expect(system, isNot(contains(role.systemPrompt.trim())));
+        if (role == AgentRole.summarizer) {
+          expect(system, isNot(contains('<AGENTS.md>')));
+        } else {
+          expect(system, contains('<AGENTS.md>\n$agentsMd</AGENTS.md>'));
+        }
+      }
+    });
   });
 }

@@ -98,5 +98,40 @@ void main() {
       expect(system, contains('Foundry guardrails always take precedence'));
       expect(system, contains('fix it externally'));
     });
+
+    test('replaces base system prompt with chat override while preserving guardrails and AGENTS.md',
+        () async {
+      final tempDir = Directory.systemTemp.createTempSync('foundry-chat-p-');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      const agentsMd = '# Chat Rule\nBe concise.\n';
+      File(p.join(tempDir.path, 'AGENTS.md')).writeAsStringSync(agentsMd);
+
+      final llm = _CapturingLlmClient();
+      final engine = AgentGraphEngine(
+        config: const FoundryConfig(
+          prompts: {'chat': 'CUSTOM_CHAT_BASE_PROMPT'},
+        ),
+        llm: MockLlmClient(),
+        github: MockGitHubClient(),
+        repoPath: tempDir.path,
+        dryRun: true,
+      );
+      final agent = FactoryChatAgent(
+        llm: llm,
+        github: MockGitHubClient(),
+        runStore: engine.runStore,
+        engine: engine,
+      );
+
+      await agent.send(const [ChatMessage(sender: 'you', text: 'hi')]);
+      final system = llm.lastMessages.first.content ?? '';
+      expect(system, startsWith('CUSTOM_CHAT_BASE_PROMPT'));
+      expect(system, isNot(contains("Foundry's interactive assistant")));
+      expect(system, contains('Repository guardrails:'));
+      expect(system, contains('<AGENTS.md>\n$agentsMd</AGENTS.md>'));
+    });
   });
 }

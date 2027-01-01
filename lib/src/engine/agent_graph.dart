@@ -73,6 +73,9 @@ class AgentGraphEngine {
     return null;
   }
 
+  String _systemPromptFor(AgentRole role) =>
+      config.promptFor(role.key) ?? role.systemPrompt;
+
   Future<Map<String, Object?>> _completeReadOnlyJson({
     required AgentRole role,
     required String rootPath,
@@ -80,7 +83,8 @@ class AgentGraphEngine {
     required String? agentsMd,
     RunCancelToken? cancelToken,
   }) async {
-    final systemPrompt = appendRepoInstructions(role.systemPrompt, agentsMd);
+    final systemPrompt =
+        appendRepoInstructions(_systemPromptFor(role), agentsMd);
     final messages = <LlmMessage>[
       LlmMessage.system(systemPrompt),
       LlmMessage.user(userPrompt),
@@ -140,7 +144,7 @@ class AgentGraphEngine {
     final response = await llm.complete(
       role: AgentRole.summarizer,
       messages: [
-        LlmMessage.system(AgentRole.summarizer.systemPrompt),
+        LlmMessage.system(_systemPromptFor(AgentRole.summarizer)),
         LlmMessage.user(_formatIssue(issue)),
       ],
     );
@@ -952,7 +956,7 @@ class AgentGraphEngine {
       run: run,
       node: GraphNode.issueReview,
       role: AgentRole.issueReviewer,
-      systemPrompt: AgentRole.issueReviewer.systemPrompt,
+      systemPrompt: _systemPromptFor(AgentRole.issueReviewer),
       userPrompt: _formatIssue(issue),
       emit: emit,
       log: log,
@@ -985,7 +989,7 @@ class AgentGraphEngine {
       run: run,
       node: GraphNode.plan,
       role: AgentRole.planner,
-      systemPrompt: AgentRole.planner.systemPrompt,
+      systemPrompt: _systemPromptFor(AgentRole.planner),
       userPrompt: prompt.toString(),
       emit: emit,
       log: log,
@@ -1007,7 +1011,7 @@ class AgentGraphEngine {
       run: run,
       node: GraphNode.planReview,
       role: AgentRole.planReviewer,
-      systemPrompt: AgentRole.planReviewer.systemPrompt,
+      systemPrompt: _systemPromptFor(AgentRole.planReviewer),
       userPrompt:
           'Brief:\n${jsonEncode(brief.toJson())}\n\nPlan:\n${jsonEncode(plan.toJson())}',
       emit: emit,
@@ -1095,7 +1099,7 @@ class AgentGraphEngine {
     final agentsMd = _loadRunAgentsMd(run.worktreePath);
     final messages = <LlmMessage>[
       LlmMessage.system(
-        appendRepoInstructions(AgentRole.builder.systemPrompt, agentsMd),
+        appendRepoInstructions(_systemPromptFor(AgentRole.builder), agentsMd),
       ),
       LlmMessage.user(prompt.toString()),
     ];
@@ -1218,7 +1222,7 @@ class AgentGraphEngine {
       run: run,
       node: GraphNode.codeReview,
       role: AgentRole.codeReviewer,
-      systemPrompt: AgentRole.codeReviewer.systemPrompt,
+      systemPrompt: _systemPromptFor(AgentRole.codeReviewer),
       userPrompt:
           'Acceptance Criteria:\n${brief.acceptanceCriteria.join('\n')}\n\n'
           'Verify Results:\n${jsonEncode(verifyResults.map((v) => v.toJson()).toList())}\n\n'
@@ -1319,7 +1323,7 @@ class AgentGraphEngine {
       run: run,
       node: GraphNode.prReview,
       role: AgentRole.prReviewer,
-      systemPrompt: AgentRole.prReviewer.systemPrompt,
+      systemPrompt: _systemPromptFor(AgentRole.prReviewer),
       userPrompt:
           'Acceptance Criteria:\n${brief.acceptanceCriteria.join('\n')}\n\n'
           'Pull Requests:\n${jsonEncode(prs.map((p) => p.toJson()).toList())}\n\n'

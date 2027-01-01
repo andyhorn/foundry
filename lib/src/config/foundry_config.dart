@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
+import '../engine/agent_role.dart';
+
 /// Whether to open a single PR or a chain/stack of PRs per plan slice.
 enum PrMode { single, stacked }
 
@@ -161,6 +163,7 @@ class FoundryConfig {
     this.notifications = const NotificationConfig(),
     this.verify = const [],
     this.guardedPaths = const ['foundry.yaml'],
+    this.prompts = const {},
     this.maxPlanLoops = 5,
     this.maxBuildLoops = 5,
     this.maxBuilderTurns = 60,
@@ -180,6 +183,7 @@ class FoundryConfig {
   final NotificationConfig notifications;
   final List<String> verify;
   final List<String> guardedPaths;
+  final Map<String, String> prompts;
   final int maxPlanLoops;
   final int maxBuildLoops;
   final int maxBuilderTurns;
@@ -192,6 +196,17 @@ class FoundryConfig {
   final MergeMethod mergeMethod;
   final String? worktreeRoot;
 
+  static const String chatPromptKey = 'chat';
+
+  static final Set<String> validPromptKeys = {
+    for (final role in AgentRole.values) role.key,
+    chatPromptKey,
+  };
+
+  /// Returns the configured replacement prompt for [key], or `null` when
+  /// using the built-in default.
+  String? promptFor(String key) => prompts[key];
+
   FoundryConfig copyWith({
     String? repo,
     LlmProvider? provider,
@@ -199,6 +214,7 @@ class FoundryConfig {
     NotificationConfig? notifications,
     List<String>? verify,
     List<String>? guardedPaths,
+    Map<String, String>? prompts,
     int? maxPlanLoops,
     int? maxBuildLoops,
     int? maxBuilderTurns,
@@ -218,6 +234,7 @@ class FoundryConfig {
         notifications: notifications ?? this.notifications,
         verify: verify ?? this.verify,
         guardedPaths: guardedPaths ?? this.guardedPaths,
+        prompts: prompts ?? this.prompts,
         maxPlanLoops: maxPlanLoops ?? this.maxPlanLoops,
         maxBuildLoops: maxBuildLoops ?? this.maxBuildLoops,
         maxBuilderTurns: maxBuilderTurns ?? this.maxBuilderTurns,
@@ -299,6 +316,15 @@ class FoundryConfig {
       ..writeln('guarded_paths:')
       ..writeln('  - ${defaults.guardedPaths.join('\n  - ')}')
       ..writeln()
+      ..writeln('# Optional per-agent system prompt overrides (replace built-in prompt)')
+      ..writeln('# prompts:')
+      ..writeln('#   builder: |')
+      ..writeln('#     Custom instructions for the builder agent.')
+      ..writeln('#   planner:')
+      ..writeln('#     file: .foundry/prompts/planner.md')
+      ..writeln('#   chat:')
+      ..writeln('#     file: .foundry/prompts/chat.md')
+      ..writeln()
       ..writeln('max_plan_loops: ${defaults.maxPlanLoops}')
       ..writeln('max_build_loops: ${defaults.maxBuildLoops}')
       ..writeln('max_builder_turns: ${defaults.maxBuilderTurns}')
@@ -337,6 +363,11 @@ class FoundryConfig {
 
     final verify = _stringList(raw['verify']);
     final guardedPaths = _stringList(raw['guarded_paths']);
+    final prompts = _parsePrompts(
+      raw['prompts'],
+      configPath: path,
+      baseDir: p.dirname(p.absolute(path)),
+    );
     final prModeStr = (raw['pr_mode'] ?? 'single').toString().toLowerCase();
     final prMode = prModeStr == 'stacked' ? PrMode.stacked : PrMode.single;
     final mergeMethod = MergeMethod.fromString(raw['merge_method']?.toString());
@@ -352,6 +383,7 @@ class FoundryConfig {
       verify: verify,
       guardedPaths:
           guardedPaths.isEmpty ? const ['foundry.yaml'] : guardedPaths,
+      prompts: prompts,
       maxPlanLoops: _clampedInt(raw['max_plan_loops'], fallback: 5, min: 1, max: 10),
       maxBuildLoops:
           _clampedInt(raw['max_build_loops'], fallback: 5, min: 1, max: 10),
@@ -512,6 +544,77 @@ class FoundryConfig {
       lmStudio: current.lmStudio.copyWith(timeoutSeconds: timeoutSeconds),
       configPath: configPath,
     );
+  }
+
+  static Map<String, String> _parsePrompts(
+    Object? rawPrompts, {
+    required String configPath,
+    required String baseDir,
+  }) {
+    if (rawPrompts == null) return const {};
+    if (rawPrompts is! Map) {
+      throw FormatException('Expected YAML map for "prompts" in $configPath');
+    }
+    final validList = validPromptKeys.toList()..sort();
+    final prompts = <String, String>{};
+    for (final entry in rawPrompts.entries) {
+      final key = entry.key?.toString() ?? '';
+      if (!validPromptKeys.contains(key)) {
+        throw FormatException(
+          'Unknown agent role "$key" in prompts in $configPath. '
+          'Valid keys: ${validList.join(', ')}',
+        );
+      }
+      final value = entry.value;
+      if (value is String) {
+        if (value.trim().isEmpty) {
+          throw FormatException(
+            'Prompt for "$key" in $configPath cannot be empty',
+          );
+        }
+        prompts[key] = value;
+      } else if (value is Map) {
+        final filePath = value['file'];
+        if (value.length != 1 ||
+            filePath is! String ||
+            filePath.trim().isEmpty) {
+          throw FormatException(
+            'Invalid prompt entry for "$key" in $configPath: '
+            'map entries must contain only { file: <non-empty path> }',
+          );
+        }
+        final trimmedPath = filePath.trim();
+        final resolvedPath = p.isAbsolute(trimmedPath)
+            ? trimmedPath
+            : p.normalize(p.join(baseDir, trimmedPath));
+        final promptFile = File(resolvedPath);
+        if (!promptFile.existsSync()) {
+          throw FormatException(
+            'Prompt file "$resolvedPath" for "$key" in $configPath does not exist',
+          );
+        }
+        final String content;
+        try {
+          content = promptFile.readAsStringSync();
+        } on FileSystemException catch (e) {
+          throw FormatException(
+            'Failed to read prompt file "$resolvedPath" for "$key" in $configPath: ${e.message}',
+          );
+        }
+        if (content.trim().isEmpty) {
+          throw FormatException(
+            'Prompt file "$resolvedPath" for "$key" in $configPath is empty',
+          );
+        }
+        prompts[key] = content;
+      } else {
+        throw FormatException(
+          'Invalid prompt entry for "$key" in $configPath: '
+          'expected a string or { file: <path> } map',
+        );
+      }
+    }
+    return Map.unmodifiable(prompts);
   }
 
   static List<String> _stringList(Object? value) {

@@ -341,7 +341,8 @@ Keep replies concise, direct, and grounded in tool output.
       );
     }
 
-    final systemBuf = StringBuffer(_systemPrompt);
+    final basePrompt = engine?.config.promptFor('chat') ?? _systemPrompt;
+    final systemBuf = StringBuffer(basePrompt);
     final guardedPaths = engine?.config.guardedPaths ?? const ['foundry.yaml'];
     systemBuf.write(
       '\nRepository guardrails:\n'

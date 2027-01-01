@@ -27,6 +27,19 @@ verify:
 guarded_paths:
   - foundry.yaml
 
+# Optional per-agent system prompt overrides (replaces built-in prompt)
+# Valid keys: summarizer, triage, issue_reviewer, planner, plan_reviewer,
+#             builder, code_reviewer, pr_reviewer, chat
+# Each entry is either an inline string or { file: path/to/prompt.md }.
+# Relative file paths are resolved against the directory containing foundry.yaml.
+# prompts:
+#   builder: |
+#     Custom instructions for the builder agent.
+#   planner:
+#     file: .foundry/prompts/planner.md
+#   chat:
+#     file: .foundry/prompts/chat.md
+
 # Retry limits
 max_plan_loops: 3
 max_build_loops: 3
