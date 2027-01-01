@@ -124,6 +124,15 @@ void main() {
   KeyPressMsg charKey(String ch) =>
       KeyPressMsg(TeaKey(code: KeyCode.rune, text: ch));
 
+  KeyPressMsg backspaceKey([Set<KeyMod> modifiers = const {}]) =>
+      KeyPressMsg(TeaKey(code: KeyCode.backspace, modifiers: modifiers));
+
+  KeyPressMsg ctrlRuneKey(String ch) =>
+      KeyPressMsg(TeaKey(code: KeyCode.rune, text: ch, modifiers: {KeyMod.ctrl}));
+
+  FoundryTuiModel press(FoundryTuiModel model, KeyPressMsg msg) =>
+      model.update(msg).$1 as FoundryTuiModel;
+
   group('FoundryTuiModel', () {
     test('launches in tabless Issues + right Agent Chat layout with focus switching', () {
       var model = buildModel();
@@ -2745,6 +2754,163 @@ void main() {
       expect(againModel.showClosedRuns, isFalse);
       expect(againModel.statusLine, 'Issues focused.');
       expect(againModel.view().content, contains('ISSUES (2)'));
+    });
+
+    test('word and line deletion in Agent Chat via TeaKey modifiers', () {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatInput: 'hello world',
+      );
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.chatInput, 'hello ');
+      expect(model.chatFocused, isTrue);
+
+      model = press(model, backspaceKey({KeyMod.superKey}));
+      expect(model.chatInput, '');
+
+      model = model.copyWith(chatInput: 'hello world   ');
+      model = press(model, backspaceKey({KeyMod.meta}));
+      expect(model.chatInput, 'hello ');
+
+      model = model.copyWith(chatInput: 'hello  world');
+      model = press(model, ctrlRuneKey('w'));
+      expect(model.chatInput, 'hello  ');
+
+      model = model.copyWith(chatInput: 'hello world');
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.chatInput, '');
+      expect(model.chatFocused, isTrue);
+
+      // Plain backspace still deletes exactly one character.
+      model = model.copyWith(chatInput: 'hello');
+      model = press(model, backspaceKey());
+      expect(model.chatInput, 'hell');
+
+      // Empty-buffer presses stay in the editing state and do not fall through.
+      model = model.copyWith(chatInput: '');
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.chatInput, '');
+      expect(model.chatFocused, isTrue);
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.chatInput, '');
+      expect(model.chatFocused, isTrue);
+    });
+
+    test('word and line deletion in issue create/edit title and body', () {
+      var model = buildModel();
+      model = press(model, charKey('n'));
+      expect(model.issueFormMode, IssueFormMode.createTitle);
+      model = model.copyWith(formBuffer: 'hello world');
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.formBuffer, 'hello ');
+      expect(model.issueFormMode, IssueFormMode.createTitle);
+
+      model = model.copyWith(formBuffer: 'hello world   ');
+      model = press(model, backspaceKey({KeyMod.superKey}));
+      expect(model.formBuffer, 'hello ');
+
+      model = model.copyWith(formBuffer: 'hello world');
+      model = press(model, ctrlRuneKey('w'));
+      expect(model.formBuffer, 'hello ');
+
+      model = model.copyWith(formBuffer: 'hello world');
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.formBuffer, '');
+      expect(model.issueFormMode, IssueFormMode.createTitle);
+
+      // Advance to the body and delete a word there too.
+      model = model.copyWith(formBuffer: 'My title');
+      model = press(model, KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      expect(model.issueFormMode, IssueFormMode.createBody);
+      model = model.copyWith(formBuffer: 'first second');
+      model = press(model, backspaceKey({KeyMod.meta}));
+      expect(model.formBuffer, 'first ');
+      expect(model.issueFormMode, IssueFormMode.createBody);
+
+      // Edit title/body: prefilled buffers delete the same way.
+      model = press(model, KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = press(model, charKey('e'));
+      expect(model.issueFormMode, IssueFormMode.editTitle);
+      expect(model.formBuffer, 'First issue');
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.formBuffer, 'First ');
+      model = press(model, KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      expect(model.issueFormMode, IssueFormMode.editBody);
+      expect(model.formBuffer, 'Body 1');
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.formBuffer, '');
+      expect(model.issueFormMode, IssueFormMode.editBody);
+
+      // Empty-buffer word deletion stays in the form.
+      model = press(model, backspaceKey({KeyMod.superKey}));
+      expect(model.formBuffer, '');
+      expect(model.issueFormMode, IssueFormMode.editBody);
+    });
+
+    test('word and line deletion in settings edit fields', () {
+      var model = buildModel().copyWith(showSettings: true);
+
+      model = model.copyWith(
+        settingsEditField: SettingsEditField.baseUrl,
+        settingsBuffer: 'http://localhost:1234/v1 extra',
+      );
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.settingsBuffer, 'http://localhost:1234/v1 ');
+      expect(model.settingsEditField, SettingsEditField.baseUrl);
+
+      model = model.copyWith(
+        settingsEditField: SettingsEditField.customModel,
+        settingsBuffer: 'my model name',
+      );
+      model = press(model, backspaceKey({KeyMod.superKey}));
+      expect(model.settingsBuffer, 'my model ');
+      model = press(model, ctrlRuneKey('w'));
+      expect(model.settingsBuffer, 'my ');
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.settingsBuffer, '');
+      expect(model.settingsEditField, SettingsEditField.customModel);
+
+      model = model.copyWith(
+        settingsEditField: SettingsEditField.timeoutSeconds,
+        settingsBuffer: '300',
+      );
+      model = press(model, backspaceKey({KeyMod.meta}));
+      expect(model.settingsBuffer, '');
+      expect(model.settingsEditField, SettingsEditField.timeoutSeconds);
+
+      model = model.copyWith(
+        settingsEditField: SettingsEditField.roleModel,
+        settingsEditRole: AgentRole.planner,
+        settingsBuffer: 'planner model',
+      );
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.settingsBuffer, 'planner ');
+      expect(model.settingsEditField, SettingsEditField.roleModel);
+
+      // Empty-buffer presses stay in the editing state.
+      model = model.copyWith(settingsBuffer: '');
+      model = press(model, backspaceKey({KeyMod.superKey}));
+      expect(model.settingsBuffer, '');
+      expect(model.settingsEditField, SettingsEditField.roleModel);
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.settingsBuffer, '');
+      expect(model.settingsEditField, SettingsEditField.roleModel);
+    });
+
+    test('ctrl+w/ctrl+u/ctrl+backspace do not hijack non-editing states', () {
+      var model = buildModel().copyWith(chatInput: 'keep me', formBuffer: 'keep me');
+      model = press(model, ctrlRuneKey('w'));
+      expect(model.chatInput, 'keep me');
+      expect(model.formBuffer, 'keep me');
+      model = press(model, ctrlRuneKey('u'));
+      expect(model.chatInput, 'keep me');
+      expect(model.formBuffer, 'keep me');
+      model = press(model, backspaceKey({KeyMod.ctrl}));
+      expect(model.chatInput, 'keep me');
+      expect(model.formBuffer, 'keep me');
+      expect(model.issueFormMode, IssueFormMode.none);
+      expect(model.chatFocused, isFalse);
     });
   });
 }

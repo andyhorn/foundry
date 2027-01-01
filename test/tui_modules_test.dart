@@ -29,6 +29,147 @@ void main() {
         isNull,
       );
     });
+
+    test('modifier+backspace aliases delete a word, case-insensitively', () {
+      for (final key in [
+        'ctrl+backspace',
+        'super+backspace',
+        'meta+backspace',
+        'cmd+backspace',
+        'CTRL+Backspace',
+        'Super+BACKSPACE',
+        'META+backspace',
+        'Cmd+Backspace',
+      ]) {
+        expect(
+          LineEditor.applyKey('hello world', key: key, text: ''),
+          'hello ',
+          reason: key,
+        );
+      }
+      // A non-empty text argument must not turn the key into insertion.
+      expect(
+        LineEditor.applyKey('hello world', key: 'ctrl+backspace', text: 'x'),
+        'hello ',
+      );
+      expect(
+        LineEditor.applyKey('hello world', key: 'cmd+backspace', text: 'x'),
+        'hello ',
+      );
+    });
+
+    test('word deletion removes trailing spaces then the preceding word', () {
+      expect(
+        LineEditor.applyKey('hello world', key: 'ctrl+backspace', text: ''),
+        'hello ',
+      );
+      expect(
+        LineEditor.applyKey('hello world   ', key: 'ctrl+backspace', text: ''),
+        'hello ',
+      );
+      expect(
+        LineEditor.applyKey('hello  world', key: 'ctrl+backspace', text: ''),
+        'hello  ',
+      );
+      expect(
+        LineEditor.applyKey('hello', key: 'ctrl+backspace', text: ''),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('   ', key: 'ctrl+backspace', text: ''),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('', key: 'ctrl+backspace', text: ''),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('', key: 'cmd+backspace', text: ''),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('one two three', key: 'super+backspace', text: ''),
+        'one two ',
+      );
+    });
+
+    test('ctrl+w deletes a word and ctrl+u clears the whole buffer', () {
+      expect(
+        LineEditor.applyKey('hello world', key: 'ctrl+w', text: 'w'),
+        'hello ',
+      );
+      expect(
+        LineEditor.applyKey('hello world   ', key: 'ctrl+w', text: 'w'),
+        'hello ',
+      );
+      expect(
+        LineEditor.applyKey('hello', key: 'ctrl+w', text: 'w'),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('', key: 'ctrl+w', text: 'w'),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('hello world', key: 'ctrl+u', text: 'u'),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('', key: 'ctrl+u', text: 'u'),
+        '',
+      );
+      expect(
+        LineEditor.applyKey('hello world', key: 'CTRL+U', text: 'u'),
+        '',
+      );
+    });
+
+    test('regression: modifier printable keys and enter still return null', () {
+      expect(
+        LineEditor.applyKey('hi', key: 'ctrl+c', text: 'c'),
+        isNull,
+      );
+      expect(
+        LineEditor.applyKey('hi', key: 'alt+x', text: 'x'),
+        isNull,
+      );
+      expect(
+        LineEditor.applyKey('hi', key: 'super+x', text: 'x'),
+        isNull,
+      );
+      expect(
+        LineEditor.applyKey('hi', key: 'meta+x', text: 'x'),
+        isNull,
+      );
+      expect(
+        LineEditor.applyKey('hi', key: 'cmd+x', text: 'x'),
+        isNull,
+      );
+      expect(
+        LineEditor.applyKey('hi', key: 'enter', text: ''),
+        isNull,
+      );
+      // Shift-modified printable text still appends (shift+ behavior untouched).
+      expect(
+        LineEditor.applyKey('hi', key: 'shift+a', text: 'A'),
+        'hiA',
+      );
+    });
+
+    test('backspace and word deletion do not split surrogate pairs', () {
+      expect(
+        LineEditor.applyKey('hi😀', key: 'backspace', text: ''),
+        'hi',
+      );
+      expect(
+        LineEditor.applyKey('hi 😀', key: 'ctrl+backspace', text: ''),
+        'hi ',
+      );
+      expect(
+        LineEditor.applyKey('😀😀', key: 'ctrl+backspace', text: ''),
+        '',
+      );
+    });
   });
 
   group('WorkstreamBoard', () {
