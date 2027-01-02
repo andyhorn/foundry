@@ -82,18 +82,39 @@ class RunScheduler {
 
   Set<String> get activeRunIds => Set.unmodifiable(_activeRunIds);
 
-  /// Returns all persisted [RunOutcome.queued] runs in FIFO order (oldest first).
+  /// Returns all persisted [RunOutcome.queued] runs in queue order
+  /// (see [compareQueueOrder]: legacy runs first, then explicit
+  /// `queueOrder` ascending, then `startedAt`, then `runId`).
   List<FactoryRun> queuedRuns() {
     final queued = runStore
         .listAll()
         .where((r) => r.outcome == RunOutcome.queued && !_activeRunIds.contains(r.runId))
         .toList();
-    queued.sort((a, b) {
-      final byTime = a.startedAt.compareTo(b.startedAt);
-      if (byTime != 0) return byTime;
-      return a.runId.compareTo(b.runId);
-    });
+    queued.sort(compareQueueOrder);
     return queued;
+  }
+
+  /// Moves the queued run [runId] one position up in the queue.
+  ///
+  /// Returns `false` (with no mutation and no save) when the run is not
+  /// queued or is already at the front. Otherwise swaps it with its
+  /// predecessor, renumbers all queued runs `1..n` in the new order
+  /// (saving only runs whose `queueOrder` changed), leaves `startedAt`
+  /// untouched, and returns `true` so repeated calls walk it to the front.
+  bool moveQueuedUp(String runId) {
+    final queued = queuedRuns();
+    final idx = queued.indexWhere((r) => r.runId == runId);
+    if (idx <= 0) return false;
+    final moved = queued.removeAt(idx);
+    queued.insert(idx - 1, moved);
+    for (var i = 0; i < queued.length; i++) {
+      final run = queued[i];
+      if (run.queueOrder != i + 1) {
+        run.queueOrder = i + 1;
+        runStore.save(run);
+      }
+    }
+    return true;
   }
 
   /// Returns the 1-based FIFO position of [runId] in the queue, or `null`.
@@ -239,6 +260,11 @@ class RunScheduler {
     final resolvedRepo = repo ?? engine.config.repo ?? '';
     final resuming = resumeFrom != null && AgentGraphEngine.canResume(resumeFrom);
 
+    // Append behind every currently queued run: one past the largest
+    // explicit queueOrder (legacy no-field runs contribute nothing).
+    final appendOrder =
+        (queuedRuns().map((r) => r.queueOrder).whereType<int>().fold<int>(0, (max, v) => v > max ? v : max)) + 1;
+
     if (resuming) {
       run = FactoryRun(
         runId: resumeFrom.runId,
@@ -269,6 +295,7 @@ class RunScheduler {
         stackId: stackId ?? resumeFrom.stackId,
         parentRunId: parentRunId ?? resumeFrom.parentRunId,
         parentIssueNumber: parentIssueNumber ?? resumeFrom.parentIssueNumber,
+        queueOrder: appendOrder,
       );
       run.log('⏳ Queued for resume.');
     } else {
@@ -290,6 +317,7 @@ class RunScheduler {
         stackId: stackId,
         parentRunId: parentRunId,
         parentIssueNumber: parentIssueNumber,
+        queueOrder: appendOrder,
       );
       if (parentIssueNumber != null) {
         run.log('⏳ Queued in stack (blocked by #$parentIssueNumber).');

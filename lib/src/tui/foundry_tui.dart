@@ -1954,6 +1954,10 @@ final class FoundryTuiModel extends Model {
         }
         return (this, null);
 
+      case 'K':
+        if (showHelp) return (this, null);
+        return _moveFocusedQueuedRunUp();
+
       case 'R':
         if (isBusy) return (this, null);
         return (
@@ -2246,6 +2250,57 @@ final class FoundryTuiModel extends Model {
       );
     }
     return (nextQueues, cmds);
+  }
+
+  /// Moves the [focusedRun] one position up in the queue (Shift+K).
+  ///
+  /// Pre-checks report an explanatory [statusLine] without mutating state;
+  /// on success the history is refreshed from the shared run store and
+  /// selection is recomputed by runId so the same run stays focused.
+  (Model, Cmd?) _moveFocusedQueuedRunUp() {
+    final run = focusedRun;
+    if (run == null) {
+      return (copyWith(statusLine: 'No run selected to move up.'), null);
+    }
+    final position = scheduler.queuePosition(run.runId);
+    if (position == null) {
+      return (
+        copyWith(
+          statusLine:
+              '#${run.issueNumber} is not queued, so it cannot be moved up.',
+        ),
+        null,
+      );
+    }
+    if (position == 1) {
+      return (
+        copyWith(
+          statusLine: '#${run.issueNumber} is already first in the queue.',
+        ),
+        null,
+      );
+    }
+    if (!scheduler.moveQueuedUp(run.runId)) {
+      return (
+        copyWith(
+          statusLine: '#${run.issueNumber} could not be moved up in the queue.',
+        ),
+        null,
+      );
+    }
+    final movedRunId = run.runId;
+    final refreshed = copyWith(historyRuns: scheduler.runStore.listAll());
+    final newClosedIdx = refreshed.closedRuns.indexWhere((r) => r.runId == movedRunId);
+    final newPosition = scheduler.queuePosition(movedRunId) ?? position - 1;
+    return (
+      refreshed.copyWith(
+        closedRunIndex: newClosedIdx >= 0
+            ? newClosedIdx
+            : closedRunIndex.clamp(0, (refreshed.closedRuns.length - 1).clamp(0, 1 << 30)),
+        statusLine: 'Moved #${run.issueNumber} up to position $newPosition.',
+      ),
+      null,
+    );
   }
 
   (Model, Cmd?) _startRetryForRun(FactoryRun run, {bool resume = true}) {
@@ -4380,6 +4435,7 @@ final class FoundryTuiModel extends Model {
       _pad('  x             Stop active run (or reject awaiting)', w),
       _pad('  a / m         Approve / Merge (awaitingApproval)', w),
       _pad('  w             Toggle closed/unlisted runs list', w),
+      _pad('  K (Shift+K)   Move selected queued run up in the queue', w),
       _pad('  P (Shift+P)   Prune stale runs & worktrees (y/N)', w),
       ''.padRight(w),
       _styledPad('── Agent Chat (Right 1/3 Pane) ──', w, _Palette.accent),

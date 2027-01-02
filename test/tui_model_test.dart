@@ -564,6 +564,226 @@ void main() {
       expect(model.showHelp, isFalse);
     });
 
+    FactoryRun queuedRunForTui({
+      required String runId,
+      required int issueNumber,
+      required DateTime startedAt,
+      int? queueOrder,
+      RunOutcome outcome = RunOutcome.queued,
+    }) =>
+        FactoryRun(
+          runId: runId,
+          repo: 'example/foundry-demo',
+          issueNumber: issueNumber,
+          issueTitle: 'Issue $issueNumber',
+          branch: 'foundry/$runId',
+          baseBranch: 'main',
+          worktreePath: '',
+          startedAt: startedAt,
+          outcome: outcome,
+          queueOrder: queueOrder,
+        );
+
+    FoundryTuiModel seededQueuedModel({
+      bool showClosedRuns = false,
+      int? selectedIndex,
+      int? closedRunIndex,
+      int? workstreamIndex,
+    }) {
+      final issues = [
+        for (var n = 1; n <= 4; n++)
+          GitHubIssue(
+            number: n,
+            title: 'Issue $n',
+            body: 'Body $n',
+            state: 'OPEN',
+          ),
+      ];
+      var model = buildModel(issues: issues, showClosedRuns: showClosedRuns);
+      final runs = [
+        queuedRunForTui(
+          runId: 'q-issue-1',
+          issueNumber: 1,
+          startedAt: DateTime(2026, 1, 1),
+          queueOrder: 1,
+        ),
+        queuedRunForTui(
+          runId: 'q-issue-2',
+          issueNumber: 2,
+          startedAt: DateTime(2026, 1, 2),
+          queueOrder: 2,
+        ),
+        queuedRunForTui(
+          runId: 'q-issue-3',
+          issueNumber: 3,
+          startedAt: DateTime(2026, 1, 3),
+          queueOrder: 3,
+        ),
+        queuedRunForTui(
+          runId: 'q-issue-4',
+          issueNumber: 4,
+          startedAt: DateTime(2026, 1, 4),
+          queueOrder: 4,
+        ),
+      ];
+      for (final run in runs) {
+        model.engine.runStore.save(run);
+      }
+      return model.copyWith(
+        historyRuns: model.engine.runStore.listAll(),
+        selectedIndex: selectedIndex ?? 1,
+        closedRunIndex: closedRunIndex ?? 1,
+      );
+    }
+
+    test('K moves second queued run up and preserves runId selection (AC-6)', () {
+      var model = seededQueuedModel();
+      expect(model.focusedRun?.runId, 'q-issue-2');
+      expect(model.selectedIssueRun?.runId, 'q-issue-2');
+
+      final (moved, cmd) = model.update(charKey('K'));
+      model = moved as FoundryTuiModel;
+      expect(cmd, isNull);
+      expect(
+        model.scheduler.queuedRuns().map((r) => r.runId),
+        ['q-issue-2', 'q-issue-1', 'q-issue-3', 'q-issue-4'],
+      );
+      expect(model.focusedRun?.runId, 'q-issue-2');
+      expect(model.selectedIssueRun?.runId, 'q-issue-2');
+      expect(model.statusLine, contains('position 1'));
+      expect(model.pendingDeleteRun, isNull);
+      expect(model.pendingPrunePlan, isNull);
+      expect(model.chatInput, isEmpty);
+    });
+
+    test('K in closed-runs view preserves selectedClosedRun by runId', () {
+      // Closed runs are those not in the open issue list; seed a closed
+      // queued run set by using issues 1-2 only via a fresh model.
+      final issues = [
+        const GitHubIssue(
+          number: 1,
+          title: 'First issue',
+          body: 'Body 1',
+          state: 'OPEN',
+        ),
+        const GitHubIssue(
+          number: 2,
+          title: 'Second issue',
+          body: 'Body 2',
+          state: 'OPEN',
+        ),
+      ];
+      var closedModel = buildModel(issues: issues, showClosedRuns: true);
+      final closedRuns = [
+        queuedRunForTui(
+          runId: 'closed-1',
+          issueNumber: 10,
+          startedAt: DateTime(2026, 1, 1),
+          queueOrder: 1,
+        ),
+        queuedRunForTui(
+          runId: 'closed-2',
+          issueNumber: 11,
+          startedAt: DateTime(2026, 1, 2),
+          queueOrder: 2,
+        ),
+        queuedRunForTui(
+          runId: 'closed-3',
+          issueNumber: 12,
+          startedAt: DateTime(2026, 1, 3),
+          queueOrder: 3,
+        ),
+      ];
+      for (final run in closedRuns) {
+        closedModel.engine.runStore.save(run);
+      }
+      closedModel = closedModel.copyWith(
+        historyRuns: closedModel.engine.runStore.listAll(),
+        closedRunIndex: 1,
+      );
+      expect(closedModel.focusedRun?.runId, 'closed-2');
+      expect(closedModel.selectedClosedRun?.runId, 'closed-2');
+
+      final (moved, _) = closedModel.update(charKey('K'));
+      final after = moved as FoundryTuiModel;
+      expect(
+        after.scheduler.queuedRuns().map((r) => r.runId),
+        ['closed-2', 'closed-1', 'closed-3'],
+      );
+      expect(after.focusedRun?.runId, 'closed-2');
+      expect(after.selectedClosedRun?.runId, 'closed-2');
+      expect(after.statusLine, contains('position 1'));
+    });
+
+    test('K no-ops report status and leave order unchanged (AC-6)', () {
+      // First position.
+      var firstModel = seededQueuedModel(selectedIndex: 0);
+      expect(firstModel.focusedRun?.runId, 'q-issue-1');
+      final (firstAfter, firstCmd) = firstModel.update(charKey('K'));
+      final firstResult = firstAfter as FoundryTuiModel;
+      expect(firstCmd, isNull);
+      expect(firstResult.statusLine, contains('already first'));
+      expect(
+        firstResult.scheduler.queuedRuns().map((r) => r.runId),
+        ['q-issue-1', 'q-issue-2', 'q-issue-3', 'q-issue-4'],
+      );
+
+      // Non-queued (running) focused run.
+      var runningModel = buildModel(issues: [
+        const GitHubIssue(
+          number: 1,
+          title: 'First issue',
+          body: 'Body 1',
+          state: 'OPEN',
+        ),
+      ]);
+      final running = queuedRunForTui(
+        runId: 'running-1',
+        issueNumber: 1,
+        startedAt: DateTime(2026, 1, 1),
+        outcome: RunOutcome.running,
+      );
+      runningModel.engine.runStore.save(running);
+      runningModel = runningModel.copyWith(
+        historyRuns: runningModel.engine.runStore.listAll(),
+      );
+      expect(runningModel.focusedRun?.runId, 'running-1');
+      final (runningAfter, _) = runningModel.update(charKey('K'));
+      final runningResult = runningAfter as FoundryTuiModel;
+      expect(runningResult.statusLine, contains('not queued'));
+      expect(runningResult.scheduler.queuedRuns(), isEmpty);
+
+      // No run selected.
+      var emptyModel = buildModel();
+      final (emptyAfter, _) = emptyModel.update(charKey('K'));
+      final emptyResult = emptyAfter as FoundryTuiModel;
+      expect(emptyResult.statusLine, contains('No run selected'));
+    });
+
+    test('K while chat-focused inserts K into chatInput without reordering', () {
+      var model = seededQueuedModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatInput: '',
+      );
+      final (after, _) = model.update(charKey('K'));
+      final result = after as FoundryTuiModel;
+      expect(result.chatInput, 'K');
+      expect(
+        result.scheduler.queuedRuns().map((r) => r.runId),
+        ['q-issue-1', 'q-issue-2', 'q-issue-3', 'q-issue-4'],
+      );
+    });
+
+    test('help pane documents K as move queued run up (AC-8)', () {
+      var model = buildModel();
+      final (opened, _) = model.update(charKey('?'));
+      model = opened as FoundryTuiModel;
+      expect(model.showHelp, isTrue);
+      expect(model.view().content, contains('K (Shift+K)'));
+      expect(model.view().content, contains('Move selected queued run up'));
+    });
+
     test('renders, orders, selects, and opens active workstream cards', () {
       final running = FactoryRun(
         runId: 'run-running',
