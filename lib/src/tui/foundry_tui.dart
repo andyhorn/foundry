@@ -792,6 +792,27 @@ final class FoundryTuiModel extends Model {
 
   @override
   (Model, Cmd?) update(Msg msg) {
+    // Wheel/trackpad input: dart_tui 3.7.1 only delivers it as a distinct
+    // MouseWheelMsg when mouse reporting is enabled (see runFoundryTui,
+    // which passes withMouseCellMotion()). With mouse reporting off, the
+    // terminal instead emulates wheel/trackpad scroll as plain up/down
+    // arrow keys, which _handleKey would turn into Issues selection moves.
+    // Swallow every wheel direction here so the Issues list never moves on
+    // wheel/trackpad input; physical arrow keys and j/k still navigate.
+    // Other panes keep their keyboard scrolling ([ ] for run logs, arrows
+    // for Agent Chat), and wheel events are no-ops there too.
+    if (msg is MouseWheelMsg &&
+        _isWheelButton(msg.mouse.button) &&
+        activeView == TuiView.issues &&
+        !chatFocused &&
+        !showClosedRuns &&
+        !showHelp &&
+        !showSettings &&
+        issueFormMode == IssueFormMode.none &&
+        pendingDeleteRun == null &&
+        pendingPrunePlan == null) {
+      return (this, null);
+    }
     switch (msg) {
       case WindowSizeMsg(:final width, :final height):
         return (copyWith(width: width, height: height), null);
@@ -1258,6 +1279,13 @@ final class FoundryTuiModel extends Model {
       ]),
     );
   }
+
+  /// Whether [button] is a wheel/trackpad scroll direction.
+  static bool _isWheelButton(MouseButton button) =>
+      button == MouseButton.wheelUp ||
+      button == MouseButton.wheelDown ||
+      button == MouseButton.wheelLeft ||
+      button == MouseButton.wheelRight;
 
   Cmd _quitCmd() {
     scheduler.cancelAllActive();
@@ -4767,8 +4795,16 @@ Future<void> runFoundryTui({
   }
 
   try {
+    // Mouse reporting is enabled (withMouseCellMotion) so dart_tui 3.7.1
+    // delivers wheel/trackpad input as distinct MouseWheelMsg events instead
+    // of letting the terminal emulate it as up/down arrow keys. FoundryTuiModel
+    // swallows wheel events for the Issues list (see update()), while physical
+    // arrow keys and j/k still navigate and [ ] / chat arrows still scroll.
     await Program(
-      options: [if (altScreen) withAltScreen()],
+      options: [
+        if (altScreen) withAltScreen(),
+        withMouseCellMotion(),
+      ],
     ).run(
       FoundryTuiModel(
         engine: engine,

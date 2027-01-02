@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dart_tui/dart_tui.dart';
@@ -132,6 +133,9 @@ void main() {
 
   FoundryTuiModel press(FoundryTuiModel model, KeyPressMsg msg) =>
       model.update(msg).$1 as FoundryTuiModel;
+
+  MouseWheelMsg wheelKey(MouseButton button, {int x = 0, int y = 0}) =>
+      MouseWheelMsg(Mouse(x: x, y: y, button: button));
 
   group('FoundryTuiModel', () {
     test('launches in tabless Issues + right Agent Chat layout with focus switching', () {
@@ -2694,6 +2698,302 @@ void main() {
       expect(cmd, isNotNull);
     });
 
+    test('wheel/trackpad events do not move Issues selection at any boundary', () {
+      const threeIssues = [
+        GitHubIssue(
+          number: 1,
+          title: 'First issue',
+          body: 'Body 1',
+          state: 'OPEN',
+        ),
+        GitHubIssue(
+          number: 2,
+          title: 'Second issue',
+          body: 'Body 2',
+          state: 'OPEN',
+        ),
+        GitHubIssue(
+          number: 3,
+          title: 'Third issue',
+          body: 'Body 3',
+          state: 'OPEN',
+        ),
+      ];
+      var model = buildModel(issues: threeIssues);
+
+      // Top boundary: repeated wheel up/down (and horizontal trackpad
+      // tilts) leave the first issue selected.
+      for (var i = 0; i < 3; i++) {
+        for (final button in MouseButton.values.where(
+          (b) => b.name.startsWith('wheel'),
+        )) {
+          final (next, cmd) = model.update(wheelKey(button));
+          model = next as FoundryTuiModel;
+          expect(model.selectedIndex, 0, reason: '$button at top');
+          expect(model.selectedIssue?.number, 1, reason: '$button at top');
+          expect(cmd, isNull, reason: '$button at top');
+        }
+      }
+
+      // Middle: wheel events in either direction do not move selection.
+      model = model.copyWith(selectedIndex: 1);
+      for (var i = 0; i < 3; i++) {
+        final (up, _) = model.update(wheelKey(MouseButton.wheelUp));
+        model = up as FoundryTuiModel;
+        expect(model.selectedIndex, 1);
+        expect(model.selectedIssue?.number, 2);
+        final (down, _) = model.update(wheelKey(MouseButton.wheelDown));
+        model = down as FoundryTuiModel;
+        expect(model.selectedIndex, 1);
+        expect(model.selectedIssue?.number, 2);
+      }
+
+      // Bottom boundary: repeated wheel down/up leave the last issue selected.
+      model = model.copyWith(selectedIndex: 2);
+      for (var i = 0; i < 3; i++) {
+        final (down, _) = model.update(wheelKey(MouseButton.wheelDown));
+        model = down as FoundryTuiModel;
+        expect(model.selectedIndex, 2);
+        expect(model.selectedIssue?.number, 3);
+        final (up, _) = model.update(wheelKey(MouseButton.wheelUp));
+        model = up as FoundryTuiModel;
+        expect(model.selectedIndex, 2);
+        expect(model.selectedIssue?.number, 3);
+      }
+    });
+
+    test('keyboard navigation still moves Issues selection by one and clamps', () {
+      var model = buildModel().copyWith(selectedIndex: 0);
+
+      // Up at the top clamps; down/j move by one; j at the bottom clamps.
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.up))).$1
+          as FoundryTuiModel;
+      expect(model.selectedIndex, 0);
+      model = model.update(KeyPressMsg(TeaKey(code: KeyCode.down))).$1
+          as FoundryTuiModel;
+      expect(model.selectedIndex, 1);
+      expect(model.selectedIssue?.number, 2);
+      model = model.update(charKey('j')).$1 as FoundryTuiModel;
+      expect(model.selectedIndex, 1);
+      model = model.update(charKey('k')).$1 as FoundryTuiModel;
+      expect(model.selectedIndex, 0);
+      model = model.update(charKey('k')).$1 as FoundryTuiModel;
+      expect(model.selectedIndex, 0);
+    });
+
+    test('wheel events do not leak into Issues selection when chat is focused or a modal is open', () {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        selectedIndex: 1,
+      );
+      for (final button in [MouseButton.wheelUp, MouseButton.wheelDown]) {
+        final (next, _) = model.update(wheelKey(button));
+        model = next as FoundryTuiModel;
+        expect(model.selectedIndex, 1, reason: 'chat focused, $button');
+        expect(model.selectedIssue?.number, 2);
+      }
+
+      // Help modal open.
+      model = buildModel().copyWith(showHelp: true, selectedIndex: 1);
+      final (helpNext, _) = model.update(wheelKey(MouseButton.wheelDown));
+      expect((helpNext as FoundryTuiModel).selectedIndex, 1);
+
+      // Settings modal open.
+      model = buildModel().copyWith(showSettings: true, selectedIndex: 1);
+      final (settingsNext, _) = model.update(wheelKey(MouseButton.wheelUp));
+      expect((settingsNext as FoundryTuiModel).selectedIndex, 1);
+
+      // Issue form open.
+      model = buildModel().copyWith(
+        issueFormMode: IssueFormMode.createTitle,
+        selectedIndex: 1,
+      );
+      final (formNext, _) = model.update(wheelKey(MouseButton.wheelDown));
+      expect((formNext as FoundryTuiModel).selectedIndex, 1);
+
+      // Chat view: wheel must not move the Issues selection either.
+      model = buildModel(activeView: TuiView.chat).copyWith(selectedIndex: 1);
+      final (chatViewNext, _) = model.update(wheelKey(MouseButton.wheelDown));
+      expect((chatViewNext as FoundryTuiModel).selectedIndex, 1);
+
+      // Closed-runs surface: wheel must not move the closed-run selection.
+      final closedRun = FactoryRun(
+        runId: 'issue-999-failed',
+        repo: 'example/foundry-demo',
+        issueNumber: 999,
+        issueTitle: 'Closed issue',
+        branch: 'foundry/issue-999',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt999',
+        startedAt: DateTime(2026, 12, 31, 12),
+        outcome: RunOutcome.failed,
+      );
+      final closedModel = buildModel(history: [closedRun]).copyWith(
+        showClosedRuns: true,
+        closedRunIndex: 0,
+      );
+      final (closedNext, _) = closedModel.update(wheelKey(MouseButton.wheelDown));
+      final closedAfter = closedNext as FoundryTuiModel;
+      expect(closedAfter.closedRunIndex, 0);
+      expect(closedAfter.selectedIndex, 0);
+    });
+
+    test('wheel events do not scroll run logs or Agent Chat', () {
+      var model = buildModel().copyWith(logScrollOffset: 4);
+      final (logNext, _) = model.update(wheelKey(MouseButton.wheelDown));
+      model = logNext as FoundryTuiModel;
+      expect(model.logScrollOffset, 4);
+      expect(model.selectedIndex, 0);
+
+      final messages = [
+        for (var i = 1; i <= 25; i++)
+          ChatMessage(sender: i.isOdd ? 'you' : 'agent', text: 'Message $i'),
+      ];
+      var chatModel = buildModel().copyWith(
+        width: 104,
+        height: 24,
+        showChat: true,
+        chatFocused: true,
+        chatMessages: messages,
+        chatScrollOffset: 3,
+      );
+      final (chatNext, _) = chatModel.update(wheelKey(MouseButton.wheelUp));
+      chatModel = chatNext as FoundryTuiModel;
+      expect(chatModel.chatScrollOffset, 3);
+      expect(chatModel.selectedIndex, 0);
+    });
+
+    test(
+        'raw SGR wheel bytes through a real Program do not move Issues '
+        'selection, while raw arrow bytes do', () async {
+      // End-to-end proof of the delivery mechanism (AC-1/AC-5): this drives
+      // the same Program options runFoundryTui uses (withAltScreen +
+      // withMouseCellMotion) with the raw bytes a terminal sends, instead of
+      // constructing MouseWheelMsg directly. dart_tui 3.7.1's input decoder
+      // turns SGR wheel reports (cb 64/65/66/67, i.e. the 64 bit set) into
+      // MouseWheelMsg, and FoundryTuiModel.update swallows them; legacy
+      // arrow bytes (\x1b[A / \x1b[B) still decode to KeyPressMsg up/down.
+      // The output sink is captured so the test can also assert the program
+      // actually asked the terminal for mouse reporting (?1002h + ?1006h).
+      final inputController = StreamController<List<int>>();
+      final outputChunks = <String>[];
+      final outputController = StreamController<List<int>>();
+      outputController.stream.listen((bytes) {
+        outputChunks.add(utf8.decode(bytes, allowMalformed: true));
+      });
+      final outputSink = IOSink(outputController.sink);
+
+      final program = Program(
+        options: [
+          withInput(inputController.stream),
+          withOutput(outputSink),
+          withAltScreen(),
+          withMouseCellMotion(),
+          withWindowSize(104, 32),
+          withPlainMode(false),
+          withoutSignalHandler(),
+        ],
+      );
+      final runFuture = program.run(buildModel());
+
+      // Wait until the first frame has been drawn (mouse-enable sequences
+      // are emitted by the renderer on the first render). Fail loudly if
+      // they never arrive: without withMouseCellMotion() the terminal is
+      // never asked for mouse reporting, so wheel input would be emulated
+      // as arrow keys instead of arriving as MouseWheelMsg.
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!outputChunks.any((chunk) => chunk.contains('\x1b[?1002h')) &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final outputSoFar = outputChunks.join();
+      expect(
+        outputSoFar,
+        contains('\x1b[?1002h'),
+        reason: 'the program must ask the terminal for mouse reporting '
+            'before wheel bytes can arrive as MouseWheelMsg',
+      );
+      expect(
+        outputSoFar,
+        contains('\x1b[?1006h'),
+        reason: 'withMouseCellMotion must enable SGR extended coordinates',
+      );
+
+      // init() reloads the issues from the mock GitHub client (101-103),
+      // replacing the model's initial list. Settle briefly so that load
+      // lands before input is sent, so the assertions below are about the
+      // loaded list, not a race with _loadIssuesCmd.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      // SGR wheel reports over the Issues list: down, up, left, right.
+      // cb 64 = wheel up, 65 = wheel down, 66 = wheel left, 67 = wheel right.
+      for (final cb in [65, 64, 66, 67, 65, 64]) {
+        inputController.add(utf8.encode('\x1b[<$cb;5;5M'));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      // Physical arrow keys still navigate: down moves to issue 102, up back.
+      inputController.add(utf8.encode('\x1b[B'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      inputController.add(utf8.encode('\x1b[A'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      program.quit();
+      final finalModel = await runFuture.timeout(const Duration(seconds: 5));
+      expect(finalModel, isA<FoundryTuiModel>());
+      final tuiModel = finalModel as FoundryTuiModel;
+      // Wheel events left the selection at issue 101; the down/up arrow
+      // pair moved it to issue 102 and back to issue 101.
+      expect(tuiModel.selectedIndex, 0);
+      expect(tuiModel.selectedIssue?.number, 101);
+
+      await inputController.close();
+      await outputSink.flush();
+      await outputSink.close();
+      await outputController.close();
+    });
+
+    test(
+        'negative control: raw SGR wheel bytes decode to MouseWheelMsg and '
+        'would move a guard-less model', () async {
+      // Proves the integration test above is not vacuous: the same raw
+      // bytes, fed through the same Program options, reach update() as
+      // MouseWheelMsg (not as arrow keys), and a model that handles wheel
+      // events like arrow keys does move. FoundryTuiModel's guard is what
+      // stops that movement.
+      final seen = <String>[];
+      final inputController = StreamController<List<int>>();
+      final outputController = StreamController<List<int>>();
+      outputController.stream.listen((_) {});
+      final outputSink = IOSink(outputController.sink);
+
+      final program = Program(
+        options: [
+          withInput(inputController.stream),
+          withOutput(outputSink),
+          withAltScreen(),
+          withMouseCellMotion(),
+          withWindowSize(104, 32),
+          withPlainMode(false),
+          withoutSignalHandler(),
+        ],
+      );
+      final runFuture = program.run(_WheelProbeModel(seen));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      inputController.add(utf8.encode('\x1b[<65;5;5M')); // wheel down
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      inputController.add(utf8.encode('\x1b[<64;5;5M')); // wheel up
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      program.quit();
+      final finalModel =
+          await runFuture.timeout(const Duration(seconds: 5));
+      expect(seen, ['wheelDown', 'wheelUp']);
+      expect((finalModel as _WheelProbeModel).index, 0);
+      await inputController.close();
+      await outputSink.close();
+      await outputController.close();
+    });
+
     test('help pane lists Agent Chat scroll keys', () {
       var model = buildModel();
       model = model.update(charKey('?')).$1 as FoundryTuiModel;
@@ -3395,6 +3695,36 @@ void main() {
       expect(model.chatFocused, isFalse);
     });
   });
+}
+
+/// Probe model for the raw-bytes negative control: records every wheel
+/// direction it receives and moves [index] like arrow keys would, so the
+/// test can prove SGR wheel bytes decode to [MouseWheelMsg] through a real
+/// [Program] and that FoundryTuiModel's guard is what prevents movement.
+final class _WheelProbeModel extends Model {
+  _WheelProbeModel(this.seen, {this.index = 0});
+  final List<String> seen;
+  final int index;
+
+  @override
+  Cmd? init() => null;
+
+  @override
+  (Model, Cmd?) update(Msg msg) {
+    if (msg is MouseWheelMsg) {
+      seen.add(msg.mouse.button.name);
+      final next = switch (msg.mouse.button) {
+        MouseButton.wheelDown || MouseButton.wheelRight => index + 1,
+        MouseButton.wheelUp || MouseButton.wheelLeft => index - 1,
+        _ => index,
+      };
+      return (_WheelProbeModel(seen, index: next), null);
+    }
+    return (this, null);
+  }
+
+  @override
+  View view() => newView('probe $index');
 }
 
 Future<Msg> _firstMatchingMsg(Cmd cmd) async {
