@@ -1570,6 +1570,60 @@ void main() {
       expect(failedContent, contains('✗ Verify failed'));
     });
 
+    test('right-aligns plan and build counters in the Run pane header', () {
+      const counters = 'plan 2 · build 3';
+      const elapsed = '1m';
+      const reason = 'waiting on review';
+
+      FactoryRun run({String? reason}) => FactoryRun(
+            runId: 'run-header-layout',
+            repo: 'example/foundry-demo',
+            issueNumber: 1,
+            issueTitle: 'First issue',
+            branch: 'foundry/issue-1',
+            baseBranch: 'main',
+            worktreePath: '/tmp/wt-header',
+            startedAt: DateTime(2026, 12, 31, 10),
+            completedAt: DateTime(2026, 12, 31, 10, 1, 30),
+            outcome: RunOutcome.running,
+            planLoops: 2,
+            buildLoops: 3,
+            reason: reason,
+          );
+
+      String headerLine(FactoryRun r, int width, int height) {
+        final plain = buildModel(history: [r])
+            .copyWith(width: width, height: height, runDetailRunId: r.runId)
+            .view()
+            .content
+            .split('\n')
+            .map((l) => l.replaceAll(RegExp(r'\x1B\[[0-9;]*m'), ''))
+            .toList();
+        return plain.firstWhere((l) => l.contains(counters));
+      }
+
+      // Normal width: elapsed on the left, gap, counters flush right.
+      final normal = headerLine(run(reason: reason), 104, 32);
+      expect(normal.length, 104);
+      expect(normal, contains('elapsed $elapsed'));
+      expect(normal.endsWith(counters), isTrue);
+      expect(normal.indexOf(counters), normal.length - counters.length);
+      final gapStart = normal.indexOf(elapsed) + elapsed.length;
+      expect(normal.substring(gapStart, normal.indexOf(counters)).trim(), isEmpty);
+      expect(normal.indexOf(counters) - gapStart, greaterThanOrEqualTo(1));
+
+      // Narrow width: counters stay flush right.
+      final narrow = headerLine(run(), 60, 32);
+      expect(narrow.length, 60);
+      expect(narrow.endsWith(counters), isTrue);
+      expect(narrow.indexOf(counters), narrow.length - counters.length);
+
+      // Narrower width where leftPart + counters fall back to inline separator.
+      final extreme = headerLine(run(), 30, 32);
+      expect(extreme.length, 30);
+      expect(extreme, contains(counters));
+    });
+
     test('scrolls Agent Chat with Up/Down and PgUp/PgDn, clamps, and resets on send or /clear', () {
       final messages = [
         for (var i = 1; i <= 25; i++)
