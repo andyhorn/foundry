@@ -364,6 +364,23 @@ class RunScheduler {
     _activeIssues.remove(runId);
   }
 
+  /// Cleanly de-queues a persisted [RunOutcome.queued] run by deleting its
+  /// snapshot from the store, without cancelling any token or marking it
+  /// finished.
+  ///
+  /// Returns `false` (leaving the store and active state unchanged) when
+  /// [runId] is active/reserved, has no persisted snapshot, or its freshly
+  /// loaded outcome is not [RunOutcome.queued]. On success returns the
+  /// result of [RunStore.delete].
+  bool dequeue(String runId) {
+    if (isActive(runId) || _activeCancelTokens.containsKey(runId)) {
+      return false;
+    }
+    final run = runStore.load(runId);
+    if (run == null || run.outcome != RunOutcome.queued) return false;
+    return runStore.delete(runId);
+  }
+
   /// Cancels an active run's token, or removes a queued run from the queue.
   ///
   /// Returns `true` if a running token was signalled or a queued run was stopped.

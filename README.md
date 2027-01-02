@@ -71,7 +71,7 @@ dart run bin/foundry.dart -C /path/to/repo tui
 - `Esc`: Close the run detail view and return to the list
 - `[` / `]` or `PgUp`/`PgDn`: Scroll logs in the run detail view (only while it is open)
 - `f`: Restart the active run for the selected issue
-- `x`: Stop the active run (or request changes when awaiting approval)
+- `x`: Dequeue a queued run, stop the active run, or request changes when awaiting approval
 - `a` / `m`: Approve / Approve & Merge (when awaiting approval)
 - `w`: Toggle closed/unlisted runs list
 - `P` (`Shift+P`): Bulk-prune stale runs (approved, superseded, closed-issue) & clean worktrees/branches (with `y/N` confirmation)

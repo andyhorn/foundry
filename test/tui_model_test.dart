@@ -59,6 +59,68 @@ void main() {
   String spinnerFrame(int tick) =>
       const ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][tick % 10];
 
+  /// Builds a model backed by a real [RunScheduler] whose seeded [history]
+  /// runs are persisted to the engine's [RunStore], so `x` handling exercises
+  /// the real dequeue/cancel paths.
+  ({
+    FoundryTuiModel model,
+    AgentGraphEngine engine,
+    RunScheduler scheduler,
+  }) buildPersistedModel({
+    List<GitHubIssue>? issues,
+    List<FactoryRun>? history,
+    bool showClosedRuns = false,
+    int closedRunIndex = 0,
+    int selectedIndex = 0,
+    FoundryConfig config = const FoundryConfig(),
+  }) {
+    final tempDir = Directory.systemTemp.createTempSync('foundry_tui_dequeue_');
+    addTearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+    final github = MockGitHubClient(issues: issues);
+    final engine = AgentGraphEngine(
+      config: config,
+      llm: MockLlmClient(),
+      github: github,
+      repoPath: tempDir.path,
+      dryRun: true,
+    );
+    final scheduler = RunScheduler(engine: engine);
+    for (final run in history ?? const <FactoryRun>[]) {
+      engine.runStore.save(run);
+    }
+    final model = FoundryTuiModel(
+      engine: engine,
+      github: github,
+      scheduler: scheduler,
+      mockMode: true,
+      showClosedRuns: showClosedRuns,
+      closedRunIndex: closedRunIndex,
+      issues: issues ??
+          const [
+            GitHubIssue(
+              number: 1,
+              title: 'First issue',
+              body: 'Body 1',
+              state: 'OPEN',
+            ),
+            GitHubIssue(
+              number: 2,
+              title: 'Second issue',
+              body: 'Body 2',
+              state: 'OPEN',
+            ),
+          ],
+      historyRuns: history ?? const [],
+      selectedIndex: selectedIndex,
+      resolvedRepo: 'example/foundry-demo',
+    );
+    return (model: model, engine: engine, scheduler: scheduler);
+  }
+
   KeyPressMsg charKey(String ch) =>
       KeyPressMsg(TeaKey(code: KeyCode.rune, text: ch));
 
@@ -1694,6 +1756,177 @@ void main() {
       expect(model.chatBusy, isFalse);
       expect(model.chatScrollOffset, greaterThan(offsetBefore));
       expect(model.view().content, contains('Message 15'));
+    });
+
+    test('Issues footer shows x dequeue for queued and x stop for running', () {
+      FactoryRun runFor(int issue, RunOutcome outcome) => FactoryRun(
+            runId: 'issue-$issue-$outcome',
+            repo: 'example/foundry-demo',
+            issueNumber: issue,
+            issueTitle: 'Issue $issue',
+            branch: 'foundry/issue-$issue',
+            baseBranch: 'main',
+            worktreePath: '',
+            startedAt: DateTime(2026, 12, 31),
+            outcome: outcome,
+          );
+
+      final queued = buildModel(history: [runFor(1, RunOutcome.queued)]);
+      expect(queued.selectedIssueRun?.outcome, RunOutcome.queued);
+      expect(queued.view().content, contains('x dequeue'));
+      expect(queued.view().content, isNot(contains('x stop')));
+
+      final running = buildModel(history: [runFor(1, RunOutcome.running)]);
+      expect(running.selectedIssueRun?.outcome, RunOutcome.running);
+      expect(running.view().content, contains('x stop'));
+      expect(running.view().content, isNot(contains('x dequeue')));
+    });
+
+    test('closed-runs footer shows x dequeue for a queued focused run', () {
+      final queued = FactoryRun(
+        runId: 'issue-42-queued',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42',
+        startedAt: DateTime(2026, 12, 31),
+        outcome: RunOutcome.queued,
+      );
+      final model = buildModel(
+        history: [queued],
+        showClosedRuns: true,
+      );
+      expect(model.focusedRun?.runId, 'issue-42-queued');
+      expect(model.view().content, contains('x dequeue'));
+      expect(model.view().content, isNot(contains('x stop')));
+    });
+
+    test('x dequeues a queued closed-runs run and refreshes history', () {
+      final queued = FactoryRun(
+        runId: 'issue-42-queued',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42',
+        startedAt: DateTime(2026, 12, 31),
+        outcome: RunOutcome.queued,
+      );
+      final built = buildPersistedModel(
+        history: [queued],
+        showClosedRuns: true,
+      );
+      var model = built.model;
+      expect(model.focusedRun?.runId, 'issue-42-queued');
+
+      final (updated, cmd) = model.update(charKey('x'));
+      model = updated as FoundryTuiModel;
+      expect(cmd, isNull);
+      expect(model.statusLine, contains('Dequeued #42.'));
+      expect(model.historyRuns.map((r) => r.runId), isNot(contains('issue-42-queued')));
+      expect(built.engine.runStore.load('issue-42-queued'), isNull);
+      expect(
+        built.engine.runStore.listAll().any((r) => r.outcome == RunOutcome.held),
+        isFalse,
+      );
+      expect(model.focusedRun, isNull);
+    });
+
+    test('x dequeues a queued run from the Issues screen', () {
+      final queued = FactoryRun(
+        runId: 'issue-1-queued',
+        repo: 'example/foundry-demo',
+        issueNumber: 1,
+        issueTitle: 'First issue',
+        branch: 'foundry/issue-1',
+        baseBranch: 'main',
+        worktreePath: '',
+        startedAt: DateTime(2026, 12, 31),
+        outcome: RunOutcome.queued,
+      );
+      final built = buildPersistedModel(history: [queued]);
+      var model = built.model;
+      expect(model.selectedIssueRun?.runId, 'issue-1-queued');
+
+      final (updated, cmd) = model.update(charKey('x'));
+      model = updated as FoundryTuiModel;
+      expect(cmd, isNull);
+      expect(model.statusLine, contains('Dequeued #1.'));
+      expect(model.historyRuns, isEmpty);
+      expect(built.engine.runStore.load('issue-1-queued'), isNull);
+      expect(
+        built.engine.runStore.listAll().any((r) => r.outcome == RunOutcome.held),
+        isFalse,
+      );
+    });
+
+    test('x on a running closed-runs run stops via cancel, not dequeue', () {
+      final running = FactoryRun(
+        runId: 'issue-42-running',
+        repo: 'example/foundry-demo',
+        issueNumber: 42,
+        issueTitle: 'Add retry logic',
+        branch: 'foundry/issue-42',
+        baseBranch: 'main',
+        worktreePath: '/tmp/wt42',
+        startedAt: DateTime(2026, 12, 31),
+        outcome: RunOutcome.running,
+      );
+      final built = buildPersistedModel(
+        history: [running],
+        showClosedRuns: true,
+      );
+      final token = RunCancelToken();
+      var model = built.model.copyWith(
+        isBusy: true,
+        activeRun: running,
+        activeRunCancelToken: token,
+      );
+
+      final (updated, _) = model.update(charKey('x'));
+      model = updated as FoundryTuiModel;
+      expect(token.isCancelled, isTrue);
+      expect(model.statusLine, contains('Stopped #42'));
+      expect(model.statusLine, isNot(contains('Dequeued')));
+      // stopRun mutates the in-memory run (dryRun skips re-persisting) and
+      // the snapshot is not deleted by the stop path.
+      expect(running.outcome, RunOutcome.held);
+      expect(running.reason, 'cancelled-by-user');
+      expect(built.engine.runStore.load('issue-42-running'), isNotNull);
+    });
+
+    test('x on a running Issues-screen run stops via scheduler cancel token', () {
+      final built = buildPersistedModel(
+        config: const FoundryConfig(maxConcurrentRuns: 1),
+      );
+      final scheduler = built.scheduler;
+      final first = scheduler.enqueue(
+        const GitHubIssue(
+          number: 1,
+          title: 'First issue',
+          body: 'Body 1',
+          state: 'OPEN',
+        ),
+      );
+      expect(first.wasStarted, isTrue);
+      final token = first.cancelToken!;
+      var model = built.model.copyWith(
+        isBusy: true,
+        activeRun: first.run,
+        activeRunCancelToken: token,
+        historyRuns: [first.run],
+      );
+
+      final (updated, _) = model.update(charKey('x'));
+      model = updated as FoundryTuiModel;
+      expect(token.isCancelled, isTrue);
+      expect(model.statusLine, contains('Stopped #1'));
+      expect(model.statusLine, isNot(contains('Dequeued')));
+      expect(built.engine.runStore.load(first.run.runId)?.outcome,
+          RunOutcome.running);
     });
 
     test('help pane lists Agent Chat scroll keys', () {
