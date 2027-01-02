@@ -2203,6 +2203,367 @@ void main() {
           RunOutcome.running);
     });
 
+    test('AC-1: pendingChatMessages defaults to empty and is preserved/updated via copyWith', () {
+      final model = buildModel();
+      expect(model.pendingChatMessages, isEmpty);
+
+      final queued = model.copyWith(pendingChatMessages: const ['a', 'b']);
+      expect(queued.pendingChatMessages, ['a', 'b']);
+
+      // copyWith without the argument preserves the queue.
+      expect(queued.copyWith(chatInput: 'x').pendingChatMessages, ['a', 'b']);
+      // copyWith with a new value replaces it.
+      expect(
+        queued.copyWith(pendingChatMessages: const ['c']).pendingChatMessages,
+        ['c'],
+      );
+    });
+
+    test('AC-2: Enter while busy queues FIFO, clears input, keeps busy, null command', () {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 3,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        chatInput: 'second',
+      );
+
+      final (queued1, cmd1) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = queued1 as FoundryTuiModel;
+      expect(model.chatInput, isEmpty);
+      expect(model.pendingChatMessages, ['second']);
+      expect(model.chatMessages, hasLength(1));
+      expect(model.chatBusy, isTrue);
+      expect(cmd1, isNull);
+      expect(model.statusLine, 'Queued message (1 waiting).');
+
+      model = model.copyWith(chatInput: 'third');
+      final (queued2, cmd2) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = queued2 as FoundryTuiModel;
+      expect(model.pendingChatMessages, ['second', 'third']);
+      expect(model.chatMessages, hasLength(1));
+      expect(model.chatBusy, isTrue);
+      expect(cmd2, isNull);
+      expect(model.statusLine, 'Queued message (2 waiting).');
+    });
+
+    test('AC-3: Enter on empty or whitespace-only text while busy is a no-op', () {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 2,
+        pendingChatMessages: const ['queued-one'],
+        chatInput: '   ',
+      );
+
+      final (afterSpace, cmdSpace) =
+          model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = afterSpace as FoundryTuiModel;
+      expect(model.pendingChatMessages, ['queued-one']);
+      expect(model.chatInput, '   ');
+      expect(model.chatBusy, isTrue);
+      expect(cmdSpace, isNull);
+
+      model = model.copyWith(chatInput: '');
+      final (afterEmpty, cmdEmpty) =
+          model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = afterEmpty as FoundryTuiModel;
+      expect(model.pendingChatMessages, ['queued-one']);
+      expect(model.chatInput, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(cmdEmpty, isNull);
+    });
+
+    test('AC-4: queued messages render with a queued indicator in FIFO order, not as You:', () {
+      final model = buildModel().copyWith(
+        width: 104,
+        height: 32,
+        showChat: true,
+        chatFocused: true,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'sent-one')],
+        pendingChatMessages: const ['queued-one', 'queued-two'],
+      );
+      final ansi = RegExp(r'\x1b\[[0-9;]*m');
+      final content = model.view().content.replaceAll(ansi, '');
+      final firstIdx = content.indexOf('queued: queued-one');
+      final secondIdx = content.indexOf('queued: queued-two');
+      expect(firstIdx, greaterThanOrEqualTo(0));
+      expect(secondIdx, greaterThan(firstIdx));
+      // Queued texts must not be presented as sent messages: the only `You:`
+      // label in the chat pane belongs to the sent message, and no `You:`
+      // line is followed by a queued text.
+      final chatLines = content
+          .split('\n')
+          .map((l) => l.split(' │ ').last.trimRight())
+          .toList();
+      final youIdx = chatLines.indexOf('You:');
+      expect(youIdx, greaterThanOrEqualTo(0));
+      expect(chatLines[youIdx + 1], 'sent-one');
+      expect(chatLines, isNot(contains('queued-one')));
+      expect(chatLines, isNot(contains('queued-two')));
+
+      final emptyQueue = buildModel().copyWith(
+        width: 104,
+        height: 32,
+        showChat: true,
+        chatFocused: true,
+      );
+      expect(emptyQueue.view().content, isNot(contains('queued:')));
+    });
+
+    test('AC-5: active reply dequeues head, dispatches it, and idles on empty queue', () async {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 5,
+        chatScrollOffset: 4,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        pendingChatMessages: const ['second'],
+      );
+
+      final (afterReply, cmd) = model.update(
+        const ChatReplyMsg(ChatReply(reply: 'reply-one'), requestId: 5),
+      );
+      model = afterReply as FoundryTuiModel;
+      expect(model.chatMessages, hasLength(3));
+      expect(model.chatMessages[1].sender, 'agent');
+      expect(model.chatMessages[1].text, 'reply-one');
+      expect(model.chatMessages[2].sender, 'you');
+      expect(model.chatMessages[2].text, 'second');
+      expect(model.pendingChatMessages, isEmpty);
+      expect(model.chatScrollOffset, 0);
+      expect(model.chatRequestId, 6);
+      expect(model.chatBusy, isTrue);
+      expect(cmd, isNotNull);
+
+      // The dispatched command carries the updated history (mock echoes last).
+      final replyMsg = await _firstMatchingMsg(cmd!);
+      expect(replyMsg, isA<ChatReplyMsg>());
+      expect((replyMsg as ChatReplyMsg).requestId, 6);
+      expect(replyMsg.reply.reply, contains('Got "second"'));
+
+      // Completing the drained dispatch with an empty queue idles.
+      final (idle, idleCmd) = model.update(
+        ChatReplyMsg(const ChatReply(reply: 'reply-two'), requestId: model.chatRequestId),
+      );
+      model = idle as FoundryTuiModel;
+      expect(model.chatBusy, isFalse);
+      expect(model.chatMessages.last.sender, 'agent');
+      expect(model.chatMessages.last.text, 'reply-two');
+      expect(idleCmd, isNull);
+    });
+
+    test('AC-6: active error appends error before dequeued message and dispatches next', () async {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 7,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        pendingChatMessages: const ['second', 'third'],
+      );
+
+      final (afterError, cmd) = model.update(
+        const ChatErrorMsg('boom', requestId: 7),
+      );
+      model = afterError as FoundryTuiModel;
+      expect(model.chatMessages, hasLength(3));
+      expect(model.chatMessages[1].text, 'Error: boom');
+      expect(model.chatMessages[2].sender, 'you');
+      expect(model.chatMessages[2].text, 'second');
+      expect(model.pendingChatMessages, ['third']);
+      expect(model.chatBusy, isTrue);
+      expect(cmd, isNotNull);
+
+      final replyMsg = await _firstMatchingMsg(cmd!);
+      expect((replyMsg as ChatReplyMsg).requestId, 8);
+      expect(replyMsg.reply.reply, contains('Got "second"'));
+
+      // Completing the 'second' dispatch dequeues 'third' and stays busy.
+      final (afterSecond, cmd2) = model.update(
+        ChatReplyMsg(const ChatReply(reply: 'reply-two'), requestId: model.chatRequestId),
+      );
+      model = afterSecond as FoundryTuiModel;
+      expect(model.chatMessages.last.sender, 'you');
+      expect(model.chatMessages.last.text, 'third');
+      expect(model.pendingChatMessages, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(cmd2, isNotNull);
+      final thirdDispatch = await _firstMatchingMsg(cmd2!);
+      expect((thirdDispatch as ChatReplyMsg).reply.reply, contains('Got "third"'));
+
+      // Final completion with an empty queue idles.
+      final (idle, idleCmd) = model.update(
+        ChatReplyMsg(const ChatReply(reply: 'done'), requestId: model.chatRequestId),
+      );
+      model = idle as FoundryTuiModel;
+      expect(model.chatBusy, isFalse);
+      expect(idleCmd, isNull);
+    });
+
+    test('AC-7: two queued messages dispatch one each in FIFO order, busy until final completion', () async {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 1,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        pendingChatMessages: const ['second', 'third'],
+      );
+
+      final (afterFirst, cmd1) = model.update(
+        const ChatReplyMsg(ChatReply(reply: 'reply-one'), requestId: 1),
+      );
+      model = afterFirst as FoundryTuiModel;
+      expect(model.chatMessages.last.sender, 'you');
+      expect(model.chatMessages.last.text, 'second');
+      expect(model.pendingChatMessages, ['third']);
+      expect(model.chatBusy, isTrue);
+      expect(cmd1, isNotNull);
+      final firstDispatch = await _firstMatchingMsg(cmd1!);
+      expect((firstDispatch as ChatReplyMsg).reply.reply, contains('Got "second"'));
+
+      final (afterSecond, cmd2) = model.update(
+        ChatReplyMsg(const ChatReply(reply: 'reply-two'), requestId: model.chatRequestId),
+      );
+      model = afterSecond as FoundryTuiModel;
+      expect(model.chatMessages.last.sender, 'you');
+      expect(model.chatMessages.last.text, 'third');
+      expect(model.pendingChatMessages, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(cmd2, isNotNull);
+      final secondDispatch = await _firstMatchingMsg(cmd2!);
+      expect((secondDispatch as ChatReplyMsg).reply.reply, contains('Got "third"'));
+
+      final (idle, idleCmd) = model.update(
+        ChatReplyMsg(const ChatReply(reply: 'reply-three'), requestId: model.chatRequestId),
+      );
+      model = idle as FoundryTuiModel;
+      expect(model.chatBusy, isFalse);
+      expect(idleCmd, isNull);
+      // No skipping or duplication: each text appears exactly once as a sent message.
+      final sentTexts = model.chatMessages
+          .where((m) => m.sender == 'you')
+          .map((m) => m.text)
+          .toList();
+      expect(sentTexts, ['first', 'second', 'third']);
+    });
+
+    test('AC-8: stale requestId completions do not dequeue, append, or dispatch', () {
+      final model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 9,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        pendingChatMessages: const ['second'],
+      );
+
+      final (afterReply, replyCmd) = model.update(
+        const ChatReplyMsg(ChatReply(reply: 'stale'), requestId: 8),
+      );
+      final staleReply = afterReply as FoundryTuiModel;
+      expect(staleReply.chatMessages, hasLength(1));
+      expect(staleReply.pendingChatMessages, ['second']);
+      expect(staleReply.chatBusy, isTrue);
+      expect(staleReply.chatRequestId, 9);
+      expect(replyCmd, isNull);
+
+      final (afterError, errorCmd) = model.update(
+        const ChatErrorMsg('stale error', requestId: 10),
+      );
+      final staleError = afterError as FoundryTuiModel;
+      expect(staleError.chatMessages, hasLength(1));
+      expect(staleError.pendingChatMessages, ['second']);
+      expect(staleError.chatBusy, isTrue);
+      expect(staleError.chatRequestId, 9);
+      expect(errorCmd, isNull);
+    });
+
+    test('AC-9: /clear while busy clears history and queue, keeps busy/id, then idles', () {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 4,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        pendingChatMessages: const ['second'],
+        chatInput: '/clear',
+      );
+
+      final (cleared, cmd) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = cleared as FoundryTuiModel;
+      expect(model.chatMessages, isEmpty);
+      expect(model.pendingChatMessages, isEmpty);
+      expect(model.chatInput, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(model.chatRequestId, 4);
+      expect(cmd, isNull);
+
+      final (idle, idleCmd) = model.update(
+        const ChatReplyMsg(ChatReply(reply: 'late reply'), requestId: 4),
+      );
+      model = idle as FoundryTuiModel;
+      expect(model.chatBusy, isFalse);
+      expect(model.chatMessages, hasLength(1));
+      expect(idleCmd, isNull);
+    });
+
+    test('AC-10: Esc while busy preserves queue; next Enter drains head first', () async {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: true,
+        chatRequestId: 2,
+        chatMessages: const [ChatMessage(sender: 'you', text: 'first')],
+        pendingChatMessages: const ['second', 'third'],
+      );
+
+      final (cancelled, escCmd) =
+          model.update(KeyPressMsg(TeaKey(code: KeyCode.escape)));
+      model = cancelled as FoundryTuiModel;
+      expect(model.chatMessages, hasLength(1));
+      expect(model.pendingChatMessages, ['second', 'third']);
+      expect(model.chatBusy, isFalse);
+      expect(model.chatFocused, isFalse);
+      expect(model.showChat, isFalse);
+      expect(escCmd, isNull);
+
+      // Reopen and send: the queue head goes first, new text queues behind.
+      model = model.copyWith(showChat: true, chatFocused: true, chatInput: 'fourth');
+      final (sent, cmd) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = sent as FoundryTuiModel;
+      expect(model.chatMessages.last.sender, 'you');
+      expect(model.chatMessages.last.text, 'second');
+      expect(model.pendingChatMessages, ['third', 'fourth']);
+      expect(model.chatInput, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(cmd, isNotNull);
+      final dispatch = await _firstMatchingMsg(cmd!);
+      expect((dispatch as ChatReplyMsg).reply.reply, contains('Got "second"'));
+    });
+
+    test('AC-11: direct send when not busy and queue empty is unchanged', () {
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: true,
+        chatBusy: false,
+        chatInput: 'hello',
+      );
+
+      final (sent, cmd) = model.update(KeyPressMsg(TeaKey(code: KeyCode.enter)));
+      model = sent as FoundryTuiModel;
+      expect(model.chatMessages.last.sender, 'you');
+      expect(model.chatMessages.last.text, 'hello');
+      expect(model.chatInput, isEmpty);
+      expect(model.chatBusy, isTrue);
+      expect(model.pendingChatMessages, isEmpty);
+      expect(cmd, isNotNull);
+    });
+
     test('help pane lists Agent Chat scroll keys', () {
       var model = buildModel();
       model = model.update(charKey('?')).$1 as FoundryTuiModel;
