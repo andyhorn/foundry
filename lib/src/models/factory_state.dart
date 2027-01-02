@@ -26,6 +26,93 @@ enum NodeStatus {
   skipped,
 }
 
+/// High-level lifecycle stage of a [FactoryRun], derived deterministically
+/// from the current node, node statuses, and outcome.
+///
+/// Wire names are snake_case and stable; [lifecycleStageVersion] versions
+/// the mapping so consumers can detect changes.
+enum LifecycleStage {
+  scoped('scoped'),
+  planned('planned'),
+  reviewingPlan('reviewing_plan'),
+  building('building'),
+  reviewingCode('reviewing_code'),
+  merging('merging'),
+  done('done');
+
+  const LifecycleStage(this.wireName);
+
+  final String wireName;
+
+  static LifecycleStage fromWireName(String wireName) {
+    for (final stage in LifecycleStage.values) {
+      if (stage.wireName == wireName) return stage;
+    }
+    throw FormatException('Unknown LifecycleStage wire name: $wireName');
+  }
+}
+
+/// Version of the [LifecycleStage] mapping produced by [lifecycleStageFor].
+const int lifecycleStageVersion = 1;
+
+/// Pure, deterministic mapping from run state to a [LifecycleStage].
+///
+/// Precedence:
+/// 1. Terminal outcomes (approved, failed, held, changesRequested) -> done.
+/// 2. awaitingApproval -> merging.
+/// 3. Current node with status running or waiting, mapped by node.
+/// 4. Most-advanced passed node in [GraphNode] order.
+/// 5. Fallback: scoped.
+LifecycleStage lifecycleStageFor({
+  required GraphNode? currentNode,
+  required Map<GraphNode, NodeStatus> nodeStatuses,
+  required RunOutcome outcome,
+}) {
+  switch (outcome) {
+    case RunOutcome.approved:
+    case RunOutcome.failed:
+    case RunOutcome.held:
+    case RunOutcome.changesRequested:
+      return LifecycleStage.done;
+    case RunOutcome.awaitingApproval:
+      return LifecycleStage.merging;
+    case RunOutcome.queued:
+    case RunOutcome.running:
+    case RunOutcome.awaitingInput:
+      break;
+  }
+
+  if (currentNode != null) {
+    final status = nodeStatuses[currentNode];
+    if (status == NodeStatus.running || status == NodeStatus.waiting) {
+      return switch (currentNode) {
+        GraphNode.issueReview => LifecycleStage.scoped,
+        GraphNode.plan => LifecycleStage.planned,
+        GraphNode.planReview => LifecycleStage.reviewingPlan,
+        GraphNode.build || GraphNode.verify => LifecycleStage.building,
+        GraphNode.codeReview || GraphNode.prReview =>
+          LifecycleStage.reviewingCode,
+        GraphNode.openPr || GraphNode.awaitApproval => LifecycleStage.merging,
+      };
+    }
+  }
+
+  for (final node in GraphNode.values.reversed) {
+    if (nodeStatuses[node] == NodeStatus.passed) {
+      return switch (node) {
+        GraphNode.issueReview => LifecycleStage.scoped,
+        GraphNode.plan || GraphNode.planReview => LifecycleStage.planned,
+        GraphNode.build || GraphNode.verify => LifecycleStage.building,
+        GraphNode.codeReview => LifecycleStage.reviewingCode,
+        GraphNode.openPr || GraphNode.prReview || GraphNode.awaitApproval =>
+          LifecycleStage.merging,
+      };
+    }
+  }
+
+  return LifecycleStage.scoped;
+}
+
 /// Terminal or paused outcome of a [FactoryRun].
 enum RunOutcome {
   queued,

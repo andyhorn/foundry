@@ -108,6 +108,13 @@ class LmStudioClient extends LlmClient {
       res = await _postChatCompletions(payload);
     }
 
+    if (res.statusCode == 429) {
+      throw RateLimitException(
+        'LM Studio /chat/completions returned 429: ${res.body}',
+        retryAfterMs: _retryAfterMs(res.headers['retry-after']),
+      );
+    }
+
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw LmStudioException(
         'LM Studio /chat/completions returned ${res.statusCode}: ${res.body}',
@@ -158,6 +165,12 @@ class LmStudioClient extends LlmClient {
       toolCalls: toolCalls,
       model: decoded['model']?.toString() ?? model,
     );
+  }
+
+  /// Parses a `Retry-After` header (delta-seconds) into milliseconds.
+  static int? _retryAfterMs(String? header) {
+    final seconds = int.tryParse(header?.trim() ?? '');
+    return seconds == null ? null : seconds * 1000;
   }
 
   static bool _isTransientLoadError(http.Response res) {
