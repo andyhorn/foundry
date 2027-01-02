@@ -462,38 +462,34 @@ void main() {
 
   group('tick scheduling regression guard', () {
     test('foundry_tui.dart only schedules _RunTickMsg in init() and _RunTickMsg handler', () {
-      final source = File('lib/src/tui/foundry_tui.dart').readAsLinesSync();
-      final codeLines = source
-          .asMap()
-          .entries
-          .where((e) => !e.value.trimLeft().startsWith('//'))
-          .toList();
+      final raw = File('lib/src/tui/foundry_tui.dart').readAsStringSync();
+      // Strip block and line comments so prose mentions do not trigger false positives.
+      final code = raw
+          .replaceAll(RegExp(r'/\*[\s\S]*?\*/'), '')
+          .replaceAll(RegExp(r'//.*$', multiLine: true), '');
 
-      // No stray tick(..., _RunTickMsg) calls anywhere.
-      final strayTicks = codeLines
-          .where(
-            (e) =>
-                e.value.contains('tick(') && e.value.contains('_RunTickMsg'),
-          )
-          .map((e) => 'L${e.key + 1}: ${e.value.trim()}')
+      // No stray tick(..., _RunTickMsg) calls anywhere, including multi-line calls.
+      final strayTicks = RegExp(r'\btick\s*\([^;]*?_RunTickMsg\b')
+          .allMatches(code)
+          .map((m) => m.group(0)!.replaceAll(RegExp(r'\s+'), ' '))
           .toList();
       expect(strayTicks, isEmpty, reason: 'stray tick() calls found');
 
       // Only init() and the _RunTickMsg handler schedule every(..., _RunTickMsg).
-      final everySchedules = codeLines
-          .where(
-            (e) =>
-                e.value.contains('every(') && e.value.contains('_RunTickMsg'),
-          )
-          .map((e) => 'L${e.key + 1}: ${e.value.trim()}')
+      final everySchedules = RegExp(r'\bevery\s*\([^;]*?_RunTickMsg\b')
+          .allMatches(code)
+          .map((m) => m.group(0)!.replaceAll(RegExp(r'\s+'), ' '))
           .toList();
       expect(
         everySchedules,
         hasLength(2),
         reason: 'expected exactly init() and _RunTickMsg handler, got $everySchedules',
       );
-      for (final line in everySchedules) {
-        expect(line, contains('every(spinnerFrameInterval, (_) => const _RunTickMsg())'));
+      for (final match in everySchedules) {
+        expect(
+          match,
+          contains('every(spinnerFrameInterval, (_) => const _RunTickMsg'),
+        );
       }
     });
   });
