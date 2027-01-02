@@ -94,6 +94,35 @@ void main() {
       expect(loaded.validateVerify(), isNull);
     });
 
+    test('foundry.yaml.example wires verify to tool/verify.sh', () {
+      var dir = Directory.current;
+      File? example;
+      while (true) {
+        final candidate = File('${dir.path}/foundry.yaml.example');
+        if (candidate.existsSync()) {
+          example = candidate;
+          break;
+        }
+        final parent = dir.parent;
+        if (parent.path == dir.path) break;
+        dir = parent;
+      }
+      expect(
+        example,
+        isNotNull,
+        reason: 'foundry.yaml.example not found walking up from '
+            '${Directory.current.path}',
+      );
+
+      final loaded = FoundryConfig.load(dir.path, configPath: example!.path);
+      expect(loaded.verify, isNotEmpty);
+      expect(
+        loaded.verify.any((command) => command.contains('tool/verify.sh')),
+        isTrue,
+      );
+      expect(loaded.validateVerify(), isNull);
+    });
+
     test('loads inline and file-based prompts relative to config dir', () {
       final tempDir = Directory.systemTemp.createTempSync('foundry-prompts-');
       addTearDown(() => tempDir.deleteSync(recursive: true));
