@@ -111,6 +111,20 @@ class LlmResponse {
   final String? model;
 }
 
+/// Thrown when an LLM backend reports rate limiting (HTTP 429).
+///
+/// [retryAfterMs] carries the server's `Retry-After` hint in milliseconds
+/// when one was supplied.
+class RateLimitException implements Exception {
+  const RateLimitException(this.message, {this.retryAfterMs});
+
+  final String message;
+  final int? retryAfterMs;
+
+  @override
+  String toString() => 'RateLimitException: $message';
+}
+
 /// Abstract interface for LLM backends (LM Studio, mock, etc.).
 abstract class LlmClient {
   /// Whether this adapter is a deterministic mock rather than a live backend.

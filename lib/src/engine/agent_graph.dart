@@ -44,6 +44,7 @@ class AgentGraphEngine {
     ChatStore? chatStore,
     WorktreeManager? worktrees,
     this.dryRun = false,
+    this.heartbeatInterval = const Duration(seconds: 30),
   })  : runStore = runStore ?? RunStore(repoPath),
         chatStore = chatStore ?? ChatStore(repoPath),
         worktrees = worktrees ??
@@ -60,6 +61,10 @@ class AgentGraphEngine {
   final ChatStore chatStore;
   final WorktreeManager worktrees;
   final bool dryRun;
+
+  /// Interval for periodic [HeartbeatEvent]s during [run]; `null` disables
+  /// periodic ticks (a final heartbeat is still emitted on finish).
+  final Duration? heartbeatInterval;
 
   static const int _maxReadOnlyTurns = 10;
 
@@ -414,8 +419,40 @@ class AgentGraphEngine {
       log('$mark ${node.label}: $message');
     }
 
+    // Heartbeat machinery: periodic ticks while the pipeline runs, plus a
+    // final heartbeat emitted by _finish/finishCancelled after the outcome
+    // is set (so its stage reflects the terminal outcome).
+    Timer? heartbeatTimer;
+    void emitHeartbeat() {
+      emit(
+        HeartbeatEvent(
+          runId: run.runId,
+          stage: lifecycleStageFor(
+            currentNode: run.currentNode,
+            nodeStatuses: run.nodeStatuses,
+            outcome: run.outcome,
+          ),
+          timestamp: DateTime.now(),
+          activeRole: _activeRoleFor(run.currentNode),
+        ),
+      );
+    }
+
+    void emitFinalHeartbeat() {
+      heartbeatTimer?.cancel();
+      heartbeatTimer = null;
+      emitHeartbeat();
+    }
+
+    if (heartbeatInterval != null) {
+      heartbeatTimer = Timer.periodic(heartbeatInterval!, (_) => emitHeartbeat());
+    }
+
     FactoryRun finishCancelled() {
       stopRun(run);
+      heartbeatTimer?.cancel();
+      heartbeatTimer = null;
+      emitHeartbeat();
       emit(LogEvent(runId: run.runId, message: '✗ Cancelled by user.'));
       emit(RunFinishedEvent(runId: run.runId, run: run));
       return run;
@@ -424,6 +461,12 @@ class AgentGraphEngine {
     try {
       if (resuming) {
         log('↻ Resuming run $resolvedRunId from ${resumeAt.label}...');
+        if (resumeFrom.outcome == RunOutcome.awaitingApproval ||
+            resumeFrom.outcome == RunOutcome.awaitingInput) {
+          emit(
+            WaitStateChangedEvent(runId: run.runId, state: WaitState.none),
+          );
+        }
       } else {
         log('Started run $runId for #$resolvedRepo/${issue.number}: ${issue.title}');
         log('Branch: $branch (base: $baseBranchEffective)${dryRun ? ' [mock]' : ''}');
@@ -497,6 +540,14 @@ class AgentGraphEngine {
             NodeStatus.failed,
             'Rejected (${planFeedback.length} finding(s)): ${verdict.summary}',
           );
+          emit(
+            PlanRejectedEvent(
+              runId: run.runId,
+              iteration: i,
+              reason: verdict.summary,
+              findingsCount: verdict.findings.length,
+            ),
+          );
         }
       }
 
@@ -508,6 +559,7 @@ class AgentGraphEngine {
           RunOutcome.held,
           'plan-loop-cap',
           emit,
+          emitFinalHeartbeat: emitFinalHeartbeat,
         );
       }
 
@@ -605,6 +657,14 @@ class AgentGraphEngine {
             NodeStatus.failed,
             '${failureNotes.length} check(s) failed',
           );
+          emit(
+            CodeRejectedToBuildEvent(
+              runId: run.runId,
+              source: GraphNode.verify,
+              iteration: i,
+              reason: failureNotes.join('\n'),
+            ),
+          );
           continue;
         }
         finishNode(
@@ -643,6 +703,14 @@ class AgentGraphEngine {
           NodeStatus.failed,
           'Rejected (${buildFeedback.length} finding(s)): ${codeVerdict.summary}',
         );
+        emit(
+          CodeRejectedToBuildEvent(
+            runId: run.runId,
+            source: GraphNode.codeReview,
+            iteration: i,
+            reason: codeVerdict.summary,
+          ),
+        );
         for (final finding in buildFeedback) {
           log('  - $finding');
         }
@@ -654,6 +722,7 @@ class AgentGraphEngine {
           RunOutcome.held,
           'build-loop-cap',
           emit,
+          emitFinalHeartbeat: emitFinalHeartbeat,
         );
       }
 
@@ -708,12 +777,33 @@ class AgentGraphEngine {
         prVerdict.summary,
       );
       if (!prVerdict.approved) {
-        return _finish(run, RunOutcome.held, 'pr-review-rejected', emit);
+        emit(
+          CodeRejectedToBuildEvent(
+            runId: run.runId,
+            source: GraphNode.prReview,
+            iteration: run.buildLoops > 0 ? run.buildLoops : 1,
+            reason: prVerdict.summary,
+          ),
+        );
+        return _finish(
+          run,
+          RunOutcome.held,
+          'pr-review-rejected',
+          emit,
+          emitFinalHeartbeat: emitFinalHeartbeat,
+        );
       }
 
       // 6. Awaiting Human Approval
       run.currentNode = GraphNode.awaitApproval;
       run.nodeStatuses[GraphNode.awaitApproval] = NodeStatus.waiting;
+      emit(
+        WaitStateChangedEvent(
+          runId: run.runId,
+          state: WaitState.awaitingHuman,
+          reason: 'ready-for-human-approval',
+        ),
+      );
       if (resuming && run.stackId != null) {
         await cascadeRebaseDownstream(run, onLog: log);
       }
@@ -722,6 +812,23 @@ class AgentGraphEngine {
         RunOutcome.awaitingApproval,
         'ready-for-human-approval',
         emit,
+        emitFinalHeartbeat: emitFinalHeartbeat,
+      );
+    } on RateLimitException catch (e) {
+      emit(
+        WaitStateChangedEvent(
+          runId: run.runId,
+          state: WaitState.rateLimited,
+          reason: e.message,
+          retryAfterMs: e.retryAfterMs,
+        ),
+      );
+      return _finish(
+        run,
+        RunOutcome.held,
+        'rate-limited',
+        emit,
+        emitFinalHeartbeat: emitFinalHeartbeat,
       );
     } on AskHumanPauseException catch (pause) {
       run.pendingQuestion = pause.question;
@@ -729,11 +836,19 @@ class AgentGraphEngine {
       run.currentNode = node;
       run.nodeStatuses[node] = NodeStatus.waiting;
       log('⏸ Waiting for human reply (${node.label}): ${pause.question.message}');
+      emit(
+        WaitStateChangedEvent(
+          runId: run.runId,
+          state: WaitState.awaitingHuman,
+          reason: pause.question.message,
+        ),
+      );
       return _finish(
         run,
         RunOutcome.awaitingInput,
         'awaiting-human-input',
         emit,
+        emitFinalHeartbeat: emitFinalHeartbeat,
       );
     } catch (e) {
       log('✗ Error: $e');
@@ -741,7 +856,16 @@ class AgentGraphEngine {
           run.nodeStatuses[run.currentNode!] == NodeStatus.running) {
         run.nodeStatuses[run.currentNode!] = NodeStatus.failed;
       }
-      return _finish(run, RunOutcome.failed, e.toString(), emit);
+      return _finish(
+        run,
+        RunOutcome.failed,
+        e.toString(),
+        emit,
+        emitFinalHeartbeat: emitFinalHeartbeat,
+      );
+    } finally {
+      heartbeatTimer?.cancel();
+      heartbeatTimer = null;
     }
   }
 
@@ -1366,15 +1490,30 @@ class AgentGraphEngine {
     FactoryRun run,
     RunOutcome outcome,
     String reason,
-    void Function(RunEvent event) emit,
-  ) {
+    void Function(RunEvent event) emit, {
+    void Function()? emitFinalHeartbeat,
+  }) {
     run.outcome = outcome;
     run.reason = reason;
     run.completedAt = DateTime.now();
     _persistSafe(run);
+    emitFinalHeartbeat?.call();
     emit(RunFinishedEvent(runId: run.runId, run: run));
     return run;
   }
+
+  /// Role key associated with [node] for heartbeat `activeRole`, or `null`
+  /// for nodes without a dedicated LLM role.
+  static String? _activeRoleFor(GraphNode? node) => switch (node) {
+        GraphNode.issueReview => AgentRole.issueReviewer.key,
+        GraphNode.plan => AgentRole.planner.key,
+        GraphNode.planReview => AgentRole.planReviewer.key,
+        GraphNode.build => AgentRole.builder.key,
+        GraphNode.codeReview => AgentRole.codeReviewer.key,
+        GraphNode.prReview => AgentRole.prReviewer.key,
+        GraphNode.verify || GraphNode.openPr || GraphNode.awaitApproval => null,
+        null => null,
+      };
 
   /// Returns all runs in [stackId] ordered bottom-up (root first).
   List<FactoryRun> stackRuns(String stackId) {
@@ -1483,6 +1622,7 @@ class AgentGraphEngine {
     String mergeMethod = 'squash',
     bool deleteBranch = false,
     bool cleanupWorktree = false,
+    void Function(RunEvent event)? onEvent,
   }) async {
     if (run.outcome != RunOutcome.awaitingApproval) {
       throw StateError(
@@ -1508,6 +1648,9 @@ class AgentGraphEngine {
         );
       }
     }
+    onEvent?.call(
+      WaitStateChangedEvent(runId: run.runId, state: WaitState.none),
+    );
     run.outcome = RunOutcome.approved;
     run.nodeStatuses[GraphNode.awaitApproval] = NodeStatus.passed;
     run.log(merge ? 'Approved and merged run ${run.runId}.' : 'Approved run ${run.runId}.');

@@ -2847,6 +2847,22 @@ final class FoundryTuiModel extends Model {
         }
         nextBusy = scheduler.activeCount > 0;
         followUps.add(_loadHistoryCmd());
+      case PlanRejectedEvent(:final reason):
+        if (isViewedRun) {
+          nextStatus = 'Plan rejected: $reason';
+        }
+      case CodeRejectedToBuildEvent(:final source, :final reason):
+        if (isViewedRun) {
+          nextStatus = '${source.label} rejected: $reason';
+        }
+      case HeartbeatEvent(:final stage):
+        if (isViewedRun) {
+          nextStatus = 'Heartbeat: ${stage.wireName}';
+        }
+      case WaitStateChangedEvent(:final state):
+        if (isViewedRun) {
+          nextStatus = 'Wait state: ${state.wireName}';
+        }
     }
 
     return (

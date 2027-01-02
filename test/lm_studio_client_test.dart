@@ -142,6 +142,34 @@ void main() {
       expect(res.content, 'ready');
       client.close();
     });
+
+    test('maps HTTP 429 with Retry-After header to RateLimitException', () async {
+      final mockHttp = MockClient((request) async {
+        return http.Response(
+          '{"error":"rate limited"}',
+          429,
+          headers: {'retry-after': '2'},
+        );
+      });
+
+      final client = LmStudioClient(
+        config: const LmStudioConfig(),
+        httpClient: mockHttp,
+      );
+
+      await expectLater(
+        client.complete(
+          role: AgentRole.builder,
+          messages: [LlmMessage.user('hi')],
+        ),
+        throwsA(
+          isA<RateLimitException>()
+              .having((e) => e.retryAfterMs, 'retryAfterMs', 2000)
+              .having((e) => e.message, 'message', contains('429')),
+        ),
+      );
+      client.close();
+    });
   });
 
   group('LlmClient.parseJsonObject', () {
