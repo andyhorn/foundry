@@ -286,6 +286,370 @@ void main() {
     expect(loaded.maxConcurrentRuns, 3);
   });
 
+  FactoryRun queuedRun({
+    required String runId,
+    required int issueNumber,
+    required DateTime startedAt,
+    int? queueOrder,
+    RunOutcome outcome = RunOutcome.queued,
+  }) =>
+      FactoryRun(
+        runId: runId,
+        repo: 'o/r',
+        issueNumber: issueNumber,
+        issueTitle: 'Issue $issueNumber',
+        branch: 'foundry/$runId',
+        baseBranch: 'main',
+        worktreePath: '',
+        startedAt: startedAt,
+        outcome: outcome,
+        queueOrder: queueOrder,
+      );
+
+  Map<String, Map<String, Object?>> persistedSnapshots() => {
+        for (final run in runStore.listAll()) run.runId: run.toJson(),
+      };
+
+  test('moveQueuedUp swaps with predecessor and renumbers (AC-1)', () {
+    final scheduler = RunScheduler(engine: engine);
+    final first = scheduler.enqueue(_issue(1));
+    final second = scheduler.enqueue(_issue(2));
+    final third = scheduler.enqueue(_issue(3));
+    final fourth = scheduler.enqueue(_issue(4));
+    expect(first.wasStarted, isTrue);
+    expect(
+      scheduler.queuedRuns().map((r) => r.issueNumber),
+      [2, 3, 4],
+    );
+
+    expect(scheduler.moveQueuedUp(third.run.runId), isTrue);
+    expect(
+      scheduler.queuedRuns().map((r) => r.issueNumber),
+      [3, 2, 4],
+    );
+    expect(scheduler.queuePosition(third.run.runId), 1);
+    expect(scheduler.queuePosition(second.run.runId), 2);
+    expect(scheduler.queuePosition(fourth.run.runId), 3);
+
+    expect(scheduler.moveQueuedUp(fourth.run.runId), isTrue);
+    expect(scheduler.moveQueuedUp(fourth.run.runId), isTrue);
+    expect(
+      scheduler.queuedRuns().map((r) => r.issueNumber),
+      [4, 3, 2],
+    );
+    expect(scheduler.queuePosition(fourth.run.runId), 1);
+  });
+
+  test('moveQueuedUp no-ops leave persisted state unchanged (AC-2)', () {
+    final scheduler = RunScheduler(engine: engine);
+    final first = scheduler.enqueue(_issue(1));
+    final second = scheduler.enqueue(_issue(2));
+    final third = scheduler.enqueue(_issue(3));
+    final awaitingInput = queuedRun(
+      runId: 'awaiting-input-run',
+      issueNumber: 10,
+      startedAt: DateTime(2026, 1, 10),
+      outcome: RunOutcome.awaitingInput,
+    );
+    final awaitingApproval = queuedRun(
+      runId: 'awaiting-approval-run',
+      issueNumber: 11,
+      startedAt: DateTime(2026, 1, 11),
+      outcome: RunOutcome.awaitingApproval,
+    );
+    final terminal = queuedRun(
+      runId: 'terminal-run',
+      issueNumber: 12,
+      startedAt: DateTime(2026, 1, 12),
+      outcome: RunOutcome.failed,
+    );
+    runStore
+      ..save(awaitingInput)
+      ..save(awaitingApproval)
+      ..save(terminal);
+
+    final before = persistedSnapshots();
+    expect(scheduler.moveQueuedUp(second.run.runId), isFalse); // front
+    expect(scheduler.moveQueuedUp(first.run.runId), isFalse); // running
+    expect(scheduler.moveQueuedUp(awaitingInput.runId), isFalse);
+    expect(scheduler.moveQueuedUp(awaitingApproval.runId), isFalse);
+    expect(scheduler.moveQueuedUp(terminal.runId), isFalse);
+    expect(scheduler.moveQueuedUp('unknown-run-id'), isFalse);
+    expect(persistedSnapshots(), before);
+    expect(
+      scheduler.queuedRuns().map((r) => r.issueNumber),
+      [2, 3],
+    );
+    expect(third.run.runId, isNotEmpty);
+  });
+
+  test('queueOrder round-trips and legacy JSON orders by startedAt/runId', () {
+    final explicit = queuedRun(
+      runId: 'explicit-run',
+      issueNumber: 1,
+      startedAt: DateTime(2026, 1, 1),
+      queueOrder: 7,
+    );
+    expect(explicit.toJson()['queueOrder'], 7);
+    final restored = FactoryRun.fromJson(explicit.toJson());
+    expect(restored.queueOrder, 7);
+    expect(restored.startedAt, explicit.startedAt);
+
+    // Hand-written JSON without the field loads as null.
+    final legacyJson = <String, Object?>{
+      'runId': 'legacy-run',
+      'repo': 'o/r',
+      'issueNumber': 2,
+      'issueTitle': 'Legacy',
+      'branch': 'b',
+      'baseBranch': 'main',
+      'worktreePath': '',
+      'startedAt': DateTime(2026, 1, 2).toIso8601String(),
+      'outcome': 'queued',
+    };
+    expect(FactoryRun.fromJson(legacyJson).queueOrder, isNull);
+
+    // Non-numeric values load as null without throwing.
+    for (final bad in <Object?>['high', true, <String>['x'], {'v': 1}]) {
+      expect(
+        FactoryRun.fromJson({...legacyJson, 'queueOrder': bad}).queueOrder,
+        isNull,
+      );
+    }
+
+    // All-legacy ordering: startedAt ascending, then runId ascending.
+    final later = queuedRun(
+      runId: 'b-run',
+      issueNumber: 3,
+      startedAt: DateTime(2026, 1, 3),
+    );
+    final earlier = queuedRun(
+      runId: 'a-run',
+      issueNumber: 4,
+      startedAt: DateTime(2026, 1, 2),
+    );
+    final sameTime = queuedRun(
+      runId: 'c-run',
+      issueNumber: 5,
+      startedAt: DateTime(2026, 1, 2),
+    );
+    runStore
+      ..save(later)
+      ..save(sameTime)
+      ..save(earlier);
+    final scheduler = RunScheduler(engine: engine);
+    expect(
+      scheduler.queuedRuns().map((r) => r.runId),
+      ['a-run', 'c-run', 'b-run'],
+    );
+  });
+
+  test('mixed legacy/explicit comparator: legacy sorts first', () {
+    final legacyLater = queuedRun(
+      runId: 'legacy-later',
+      issueNumber: 1,
+      startedAt: DateTime(2026, 1, 5),
+    );
+    final explicitEarlier = queuedRun(
+      runId: 'explicit-earlier',
+      issueNumber: 2,
+      startedAt: DateTime(2026, 1, 1),
+      queueOrder: 1,
+    );
+    final explicitLater = queuedRun(
+      runId: 'explicit-later',
+      issueNumber: 3,
+      startedAt: DateTime(2026, 1, 2),
+      queueOrder: 2,
+    );
+    runStore
+      ..save(explicitLater)
+      ..save(explicitEarlier)
+      ..save(legacyLater);
+    final scheduler = RunScheduler(engine: engine);
+    expect(
+      scheduler.queuedRuns().map((r) => r.runId),
+      ['legacy-later', 'explicit-earlier', 'explicit-later'],
+    );
+  });
+
+  test('move persists across a fresh store/scheduler and keeps startedAt (AC-3)',
+      () {
+    final scheduler = RunScheduler(engine: engine);
+    scheduler.enqueue(_issue(1));
+    final second = scheduler.enqueue(_issue(2));
+    final third = scheduler.enqueue(_issue(3));
+    final fourth = scheduler.enqueue(_issue(4));
+    final startedAtBefore = {
+      for (final r in [second, third, fourth]) r.run.runId: r.run.startedAt,
+    };
+
+    expect(scheduler.moveQueuedUp(third.run.runId), isTrue);
+
+    final freshStore = RunStore(tempDir.path);
+    final freshEngine = AgentGraphEngine(
+      config: const FoundryConfig(maxConcurrentRuns: 1),
+      llm: MockLlmClient(),
+      github: MockGitHubClient(),
+      repoPath: tempDir.path,
+      runStore: freshStore,
+      dryRun: false,
+    );
+    final freshScheduler = RunScheduler(engine: freshEngine);
+    expect(
+      freshScheduler.queuedRuns().map((r) => r.issueNumber),
+      [3, 2, 4],
+    );
+    expect(freshScheduler.queuePosition(third.run.runId), 1);
+    for (final entry in startedAtBefore.entries) {
+      expect(freshStore.load(entry.key)!.startedAt, entry.value);
+    }
+    expect(freshStore.load(third.run.runId)!.queueOrder, 1);
+    expect(freshStore.load(second.run.runId)!.queueOrder, 2);
+    expect(freshStore.load(fourth.run.runId)!.queueOrder, 3);
+  });
+
+  test('enqueue appends behind legacy and explicit queued runs (AC-4)', () {
+    final legacy = queuedRun(
+      runId: 'legacy-run',
+      issueNumber: 20,
+      startedAt: DateTime(2026, 1, 1),
+    );
+    final explicit = queuedRun(
+      runId: 'explicit-run',
+      issueNumber: 21,
+      startedAt: DateTime(2026, 1, 2),
+      queueOrder: 5,
+    );
+    runStore
+      ..save(legacy)
+      ..save(explicit);
+
+    final scheduler = RunScheduler(engine: engine);
+    // Occupy the single slot so the new run queues behind the seeded runs.
+    expect(scheduler.enqueue(_issue(1)).wasStarted, isTrue);
+    final result = scheduler.enqueue(_issue(22));
+    expect(result.wasQueued, isTrue);
+    expect(result.queuePosition, 3);
+    expect(
+      scheduler.queuedRuns().map((r) => r.runId),
+      ['legacy-run', 'explicit-run', result.run.runId],
+    );
+    expect(scheduler.queuePosition(result.run.runId), 3);
+    expect(runStore.load(result.run.runId)!.queueOrder, 6);
+  });
+
+  test('dispatch follows moved queue order (AC-5)', () {
+    final scheduler = RunScheduler(engine: engine);
+    final first = scheduler.enqueue(_issue(1));
+    final second = scheduler.enqueue(_issue(2));
+    final third = scheduler.enqueue(_issue(3));
+
+    expect(scheduler.moveQueuedUp(third.run.runId), isTrue);
+    scheduler.markFinished(first.run.runId);
+    final firstLaunch = scheduler.nextToDispatch();
+    expect(firstLaunch, hasLength(1));
+    expect(firstLaunch.first.run.issueNumber, 3);
+
+    scheduler.markFinished(third.run.runId);
+    final secondLaunch = scheduler.nextToDispatch();
+    expect(secondLaunch, hasLength(1));
+    expect(secondLaunch.first.run.issueNumber, 2);
+    expect(second.run.runId, isNotEmpty);
+  });
+
+  test('WorkstreamBoard queued rank follows queueOrder, dedup unchanged (AC-7)',
+      () {
+    final queuedNewest = queuedRun(
+      runId: 'queued-newest',
+      issueNumber: 1,
+      startedAt: DateTime(2026, 1, 10),
+      queueOrder: 2,
+    );
+    final queuedOldest = queuedRun(
+      runId: 'queued-oldest',
+      issueNumber: 2,
+      startedAt: DateTime(2026, 1, 1),
+      queueOrder: 1,
+    );
+    final runningNewest = queuedRun(
+      runId: 'running-newest',
+      issueNumber: 3,
+      startedAt: DateTime(2026, 1, 20),
+      outcome: RunOutcome.running,
+    );
+    final runningOldest = queuedRun(
+      runId: 'running-oldest',
+      issueNumber: 4,
+      startedAt: DateTime(2026, 1, 5),
+      outcome: RunOutcome.running,
+    );
+    final projected = WorkstreamBoard.project(
+      historyRuns: [queuedNewest, runningOldest, queuedOldest, runningNewest],
+    );
+    // Running stays newest-first; queued follows explicit queueOrder.
+    expect(
+      projected.map((r) => r.runId),
+      ['running-newest', 'running-oldest', 'queued-oldest', 'queued-newest'],
+    );
+
+    // Legacy queued runs fall back to startedAt ascending, then runId.
+    final legacyLater = queuedRun(
+      runId: 'legacy-later',
+      issueNumber: 5,
+      startedAt: DateTime(2026, 1, 9),
+    );
+    final legacyEarlier = queuedRun(
+      runId: 'legacy-earlier',
+      issueNumber: 6,
+      startedAt: DateTime(2026, 1, 3),
+    );
+    final legacyProjected = WorkstreamBoard.project(
+      historyRuns: [legacyLater, legacyEarlier],
+    );
+    expect(
+      legacyProjected.map((r) => r.runId),
+      ['legacy-earlier', 'legacy-later'],
+    );
+
+    // Mixed: legacy precedes explicit even with a later startedAt.
+    final mixed = WorkstreamBoard.project(
+      historyRuns: [
+        queuedRun(
+          runId: 'explicit',
+          issueNumber: 7,
+          startedAt: DateTime(2026, 1, 1),
+          queueOrder: 1,
+        ),
+        queuedRun(
+          runId: 'legacy',
+          issueNumber: 8,
+          startedAt: DateTime(2026, 1, 8),
+        ),
+      ],
+    );
+    expect(mixed.map((r) => r.runId), ['legacy', 'explicit']);
+
+    // Dedup still picks the latest startedAt per issue, even when the older
+    // run has a better queueOrder.
+    final olderBetterOrder = queuedRun(
+      runId: 'older-better',
+      issueNumber: 9,
+      startedAt: DateTime(2026, 1, 1),
+      queueOrder: 1,
+    );
+    final newerWorseOrder = queuedRun(
+      runId: 'newer-worse',
+      issueNumber: 9,
+      startedAt: DateTime(2026, 1, 9),
+      queueOrder: 99,
+    );
+    final deduped = WorkstreamBoard.project(
+      historyRuns: [olderBetterOrder, newerWorseOrder],
+    );
+    expect(deduped.map((r) => r.runId), ['newer-worse']);
+  });
+
   test('WorkstreamBoard ranks queued right after running', () {
     final running = FactoryRun(
       runId: 'r1',

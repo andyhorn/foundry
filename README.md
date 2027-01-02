@@ -74,6 +74,7 @@ dart run bin/foundry.dart -C /path/to/repo tui
 - `x`: Dequeue a queued run, stop the active run, or request changes when awaiting approval
 - `a` / `m`: Approve / Approve & Merge (when awaiting approval)
 - `w`: Toggle closed/unlisted runs list
+- `K` (`Shift+K`): Move selected queued run up in the queue
 - `P` (`Shift+P`): Bulk-prune stale runs (approved, superseded, closed-issue) & clean worktrees/branches (with `y/N` confirmation)
 
 **Agent Chat (Right 1/3 Pane):**

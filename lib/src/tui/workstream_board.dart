@@ -31,6 +31,9 @@ abstract final class WorkstreamBoard {
       ..sort((a, b) {
         final rank = outcomeRank(a.outcome).compareTo(outcomeRank(b.outcome));
         if (rank != 0) return rank;
+        if (a.outcome == RunOutcome.queued && b.outcome == RunOutcome.queued) {
+          return compareQueueOrder(a, b);
+        }
         return b.startedAt.compareTo(a.startedAt);
       });
   }

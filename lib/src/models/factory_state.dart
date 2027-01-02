@@ -358,6 +358,7 @@ class FactoryRun {
     this.stackId,
     this.parentRunId,
     this.parentIssueNumber,
+    this.queueOrder,
   })  : nodeStatuses = nodeStatuses ??
             {for (final n in GraphNode.values) n: NodeStatus.pending},
         answeredQuestions = answeredQuestions ?? [],
@@ -397,6 +398,13 @@ class FactoryRun {
   String? parentRunId;
   int? parentIssueNumber;
 
+  /// Persisted queue priority for [RunOutcome.queued] runs (1-based).
+  ///
+  /// `null` marks a legacy run saved before queue prioritization existed;
+  /// legacy runs sort before any explicit [queueOrder] value (see
+  /// [compareQueueOrder]). Only meaningful while the run is queued.
+  int? queueOrder;
+
   void log(String message) {
     final ts = DateTime.now().toIso8601String().substring(11, 19);
     logs.add('[$ts] $message');
@@ -435,6 +443,7 @@ class FactoryRun {
         'stackId': stackId,
         'parentRunId': parentRunId,
         'parentIssueNumber': parentIssueNumber,
+        'queueOrder': queueOrder,
       };
 
   factory FactoryRun.fromJson(Map<String, Object?> json) {
@@ -504,8 +513,33 @@ class FactoryRun {
       stackId: json['stackId']?.toString(),
       parentRunId: json['parentRunId']?.toString(),
       parentIssueNumber: (json['parentIssueNumber'] as num?)?.toInt(),
+      queueOrder: _parseQueueOrder(json['queueOrder']),
     );
   }
+}
+
+/// Parses a persisted `queueOrder` defensively: only a numeric value yields
+/// an order; absent, `null`, or any non-numeric value (String, bool, List,
+/// Map) yields `null` (legacy) without throwing.
+int? _parseQueueOrder(Object? raw) => raw is num ? raw.toInt() : null;
+
+/// Shared queue ordering for queued runs.
+///
+/// Legacy runs (`queueOrder == null`) sort BEFORE any explicit value;
+/// explicit values sort ascending. Ties (both legacy or equal explicit
+/// values) fall back to [FactoryRun.startedAt] ascending, then
+/// [FactoryRun.runId] ascending.
+int compareQueueOrder(FactoryRun a, FactoryRun b) {
+  final aOrder = a.queueOrder;
+  final bOrder = b.queueOrder;
+  if (aOrder == null && bOrder != null) return -1;
+  if (aOrder != null && bOrder == null) return 1;
+  if (aOrder != null && bOrder != null && aOrder != bOrder) {
+    return aOrder.compareTo(bOrder);
+  }
+  final byTime = a.startedAt.compareTo(b.startedAt);
+  if (byTime != 0) return byTime;
+  return a.runId.compareTo(b.runId);
 }
 
 List<String> _strList(Object? raw) =>
