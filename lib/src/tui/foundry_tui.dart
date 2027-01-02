@@ -109,14 +109,18 @@ final class _MergeDoneMsg extends Msg {
   final FactoryRun run;
 }
 
-final class _ChatReplyMsg extends Msg {
-  const _ChatReplyMsg(this.reply, {required this.requestId});
+/// Completion of a chat request. Public so tests can drive the real
+/// `update()` path; production code creates these only in `_sendChatCmd`.
+final class ChatReplyMsg extends Msg {
+  const ChatReplyMsg(this.reply, {required this.requestId});
   final ChatReply reply;
   final int requestId;
 }
 
-final class _ChatErrorMsg extends Msg {
-  const _ChatErrorMsg(this.message, {required this.requestId});
+/// Failure of a chat request. Public so tests can drive the real
+/// `update()` path; production code creates these only in `_sendChatCmd`.
+final class ChatErrorMsg extends Msg {
+  const ChatErrorMsg(this.message, {required this.requestId});
   final String message;
   final int requestId;
 }
@@ -283,6 +287,7 @@ final class FoundryTuiModel extends Model {
     this.chatFocused = false,
     this.chatInput = '',
     this.chatMessages = const [],
+    this.pendingChatMessages = const [],
     this.chatScrollOffset = 0,
     this.issueFormMode = IssueFormMode.none,
     this.formBuffer = '',
@@ -355,6 +360,11 @@ final class FoundryTuiModel extends Model {
   final bool chatFocused;
   final String chatInput;
   final List<ChatMessage> chatMessages;
+
+  /// FIFO queue of chat texts entered while a reply is in flight. They are
+  /// dispatched one at a time as completions arrive, and are never shown as
+  /// sent `You:` messages until dispatched.
+  final List<String> pendingChatMessages;
   final int chatScrollOffset;
   final IssueFormMode issueFormMode;
   final String formBuffer;
@@ -422,6 +432,7 @@ final class FoundryTuiModel extends Model {
     bool? chatFocused,
     String? chatInput,
     List<ChatMessage>? chatMessages,
+    List<String>? pendingChatMessages,
     int? chatScrollOffset,
     IssueFormMode? issueFormMode,
     String? formBuffer,
@@ -491,6 +502,7 @@ final class FoundryTuiModel extends Model {
         chatFocused: chatFocused ?? this.chatFocused,
         chatInput: chatInput ?? this.chatInput,
         chatMessages: chatMessages ?? this.chatMessages,
+        pendingChatMessages: pendingChatMessages ?? this.pendingChatMessages,
         chatScrollOffset: chatScrollOffset ?? this.chatScrollOffset,
         issueFormMode: issueFormMode ?? this.issueFormMode,
         formBuffer: formBuffer ?? this.formBuffer,
@@ -575,12 +587,12 @@ final class FoundryTuiModel extends Model {
   /// Builds a chat-reply message, for tests.
   @visibleForTesting
   Msg chatReplyMsg({required ChatReply reply, required int requestId}) =>
-      _ChatReplyMsg(reply, requestId: requestId);
+      ChatReplyMsg(reply, requestId: requestId);
 
   /// Builds a chat-error message, for tests.
   @visibleForTesting
   Msg chatErrorMsg({required String message, required int requestId}) =>
-      _ChatErrorMsg(message, requestId: requestId);
+      ChatErrorMsg(message, requestId: requestId);
 
   /// Builds a run-event message, for tests.
   @visibleForTesting
@@ -974,7 +986,7 @@ final class FoundryTuiModel extends Model {
           batch([_loadHistoryCmd(), _loadIssuesCmd()]),
         );
 
-      case _ChatReplyMsg(:final reply, :final requestId):
+      case ChatReplyMsg(:final reply, :final requestId):
         if (requestId != chatRequestId) return (this, null);
         final nextMsgs = [
           ...chatMessages,
@@ -998,6 +1010,7 @@ final class FoundryTuiModel extends Model {
           chatScrollOffset: nextScrollOffset,
           chatBusy: false,
           resolvedRepo: reply.createdRepo ?? resolvedRepo,
+          chatRequestId: chatRequestId + 1,
           statusLine: reply.retryIssueNumber != null
               ? 'Starting retry run for #${reply.retryIssueNumber}...'
               : reply.createdRepo != null
@@ -1104,14 +1117,24 @@ final class FoundryTuiModel extends Model {
             followUps.add(_loadHistoryCmd());
           }
         }
-        return (nextModel, followUps.isEmpty ? null : batch(followUps));
+        final (drainedModel, drainCmd) =
+            _drainPendingChatMessage(nextModel, followUps);
+        return (drainedModel, drainCmd);
 
-      case _ChatErrorMsg(:final message, :final requestId):
+      case ChatErrorMsg(:final message, :final requestId):
         if (requestId != chatRequestId) return (this, null);
-        return (
-          copyWith(chatBusy: false, statusLine: 'Error: $message'),
-          null,
+        final nextModel = copyWith(
+          chatMessages: [
+            ...chatMessages,
+            ChatMessage(sender: 'agent', text: 'Error: $message'),
+          ],
+          chatBusy: false,
+          chatRequestId: chatRequestId + 1,
+          statusLine: 'Error: $message',
         );
+        final (drainedModel, drainCmd) =
+            _drainPendingChatMessage(nextModel, const <Cmd>[]);
+        return (drainedModel, drainCmd);
 
       case _RunTickMsg():
         // The sole spinnerTick increment. This handler also drains one
@@ -1186,6 +1209,54 @@ final class FoundryTuiModel extends Model {
       default:
         return (this, null);
     }
+  }
+
+  /// Dispatches the head of [pendingChatMessages] after an active chat
+  /// completion, if any remain. [base] already carries the completion's
+  /// appended message(s) and the advanced [chatRequestId]; [followUps] are
+  /// the completion's own follow-up commands. When the queue is empty the
+  /// model is returned unchanged (idle, no dispatch command). When a head is
+  /// dispatched, the returned model keeps `chatBusy` true, resets
+  /// `chatScrollOffset` to 0, and the returned command batches the follow-ups
+  /// with the new `_sendChatCmd` (built from the updated history and the
+  /// *current* `selectedIssue`/`focusedRun`) plus a tick.
+  (FoundryTuiModel, Cmd?) _drainPendingChatMessage(
+    FoundryTuiModel base,
+    List<Cmd> followUps,
+  ) {
+    if (base.pendingChatMessages.isEmpty) {
+      return (base, followUps.isEmpty ? null : batch(followUps));
+    }
+    final head = base.pendingChatMessages.first;
+    final updatedHistory = [
+      ...base.chatMessages,
+      ChatMessage(sender: 'you', text: head),
+    ];
+    final focusedIssue = base.selectedIssue;
+    final focusedTriage = focusedIssue != null
+        ? base.triageResults[focusedIssue.number]
+        : null;
+    final nextModel = base.copyWith(
+      chatMessages: updatedHistory,
+      pendingChatMessages: base.pendingChatMessages.sublist(1),
+      chatScrollOffset: 0,
+      chatBusy: true,
+      statusLine: 'Thinking...',
+    );
+    return (
+      nextModel,
+      batch([
+        ...followUps,
+        _sendChatCmd(
+          updatedHistory,
+          requestId: base.chatRequestId,
+          focusedIssue: focusedIssue,
+          focusedTriage: focusedTriage,
+          focusedRun: base.focusedRun,
+        ),
+        tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
+      ]),
+    );
   }
 
   Cmd _quitCmd() {
@@ -1524,6 +1595,7 @@ final class FoundryTuiModel extends Model {
     }
     if (key == 'enter') {
       final text = chatInput.trim();
+      if (text.isEmpty) return (this, null);
       if (text == '/clear') {
         if (selectedIssue != null) {
           engine.chatStore.clearIssue(selectedIssue!.number);
@@ -1531,16 +1603,65 @@ final class FoundryTuiModel extends Model {
         return (
           copyWith(
             chatMessages: const [],
+            pendingChatMessages: const [],
             chatScrollOffset: 0,
             chatInput: '',
-            chatBusy: false,
-            chatRequestId: chatRequestId + 1,
+            // While busy, leave chatBusy/chatRequestId untouched so the
+            // in-flight completion still lands (and idles with an empty
+            // queue); when idle, invalidate any stale completion as before.
+            chatRequestId: chatBusy ? chatRequestId : chatRequestId + 1,
             statusLine: 'Cleared chat history.',
           ),
           null,
         );
       }
-      if (text.isEmpty || chatBusy) return (this, null);
+      if (chatBusy) {
+        final nextQueue = [...pendingChatMessages, text];
+        return (
+          copyWith(
+            pendingChatMessages: nextQueue,
+            chatInput: '',
+            statusLine: 'Queued message (${nextQueue.length} waiting).',
+          ),
+          null,
+        );
+      }
+      if (pendingChatMessages.isNotEmpty) {
+        // Post-Esc drain: dispatch the queue head first and enqueue the new
+        // input behind any remaining queued messages.
+        final head = pendingChatMessages.first;
+        final remaining = pendingChatMessages.sublist(1);
+        final nextRequestId = chatRequestId + 1;
+        final updatedHistory = [
+          ...chatMessages,
+          ChatMessage(sender: 'you', text: head),
+        ];
+        final focusedIssue = selectedIssue;
+        final focusedTriage = focusedIssue != null
+            ? triageResults[focusedIssue.number]
+            : null;
+        return (
+          copyWith(
+            chatMessages: updatedHistory,
+            pendingChatMessages: [...remaining, text],
+            chatScrollOffset: 0,
+            chatInput: '',
+            chatBusy: true,
+            chatRequestId: nextRequestId,
+            statusLine: 'Thinking...',
+          ),
+          batch([
+            _sendChatCmd(
+              updatedHistory,
+              requestId: nextRequestId,
+              focusedIssue: focusedIssue,
+              focusedTriage: focusedTriage,
+              focusedRun: focusedRun,
+            ),
+            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
+          ]),
+        );
+      }
 
       // Direct answer to a paused run's blocking ask_human question.
       final pausedRun = selectedIssueRun;
@@ -3235,9 +3356,9 @@ final class FoundryTuiModel extends Model {
             focusedTriage: focusedTriage,
             focusedRun: focusedRun,
           );
-          return _ChatReplyMsg(reply, requestId: requestId);
+          return ChatReplyMsg(reply, requestId: requestId);
         } catch (e) {
-          return _ChatErrorMsg(e.toString(), requestId: requestId);
+          return ChatErrorMsg(e.toString(), requestId: requestId);
         }
       };
 
@@ -4009,9 +4130,21 @@ final class FoundryTuiModel extends Model {
       lines.add(text.isEmpty ? ''.padRight(w) : _styledPad(text, w, style));
     }
 
-    while (lines.length < h - bottomRows) {
+    // Queued messages stay visible above the input, outside the
+    // chatScrollOffset-trimmed history window, and are never shown as sent
+    // `You:` messages.
+    final queuedLines = <String>[];
+    for (final queued in pendingChatMessages) {
+      for (final line in _wrapWithPrefix(queued, 'queued: ', w)) {
+        queuedLines.add(_styledPad(line, w, _Palette.muted));
+      }
+    }
+    final queuedRows = queuedLines.length;
+    final historyRoom = (h - 2 - bottomRows - queuedRows).clamp(0, h);
+    while (lines.length < 2 + historyRoom) {
       lines.add(''.padRight(w));
     }
+    lines.addAll(queuedLines);
 
     final statusRow = awaitingInput
         ? _styledPad(
