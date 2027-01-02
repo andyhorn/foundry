@@ -406,13 +406,11 @@ final class FoundryTuiModel extends Model {
   final String resolvedRepo;
   final List<RunEvent>? eventQueue;
   final Map<String, List<RunEvent>> runEventQueues;
+  final bool showQuitConfirm;
 
   /// Run id whose detail view is currently open, or `null` when the list
   /// view is shown. Set/cleared only via [copyWith].
   final String? runDetailRunId;
-
-  /// Whether the quit-confirmation dialog is currently open.
-  final bool showQuitConfirm;
 
   FoundryTuiModel copyWith({
     TuiView? activeView,
@@ -474,6 +472,7 @@ final class FoundryTuiModel extends Model {
     double? chatPaneRatio,
     bool? watchRuns,
     Future<void>? watchCancel,
+    void Function()? onQuit,
     String? resolvedRepo,
     List<RunEvent>? eventQueue,
     Map<String, List<RunEvent>>? runEventQueues,
@@ -546,7 +545,7 @@ final class FoundryTuiModel extends Model {
         chatPaneRatio: chatPaneRatio ?? this.chatPaneRatio,
         watchRuns: watchRuns ?? this.watchRuns,
         watchCancel: watchCancel ?? this.watchCancel,
-        onQuit: onQuit,
+        onQuit: onQuit ?? this.onQuit,
         resolvedRepo: resolvedRepo ?? this.resolvedRepo,
         eventQueue: eventQueue ?? this.eventQueue,
         runEventQueues: runEventQueues ?? this.runEventQueues,
