@@ -120,22 +120,10 @@ abstract final class WorkstreamBoard {
     required Set<int> openIssueNumbers,
     FactoryRun? activeRun,
   }) {
-    final latestByIssue = <int, FactoryRun>{};
-    for (final run in historyRuns) {
-      final existing = latestByIssue[run.issueNumber];
-      if (existing == null || run.startedAt.isAfter(existing.startedAt)) {
-        latestByIssue[run.issueNumber] = run;
-      }
-    }
-    if (activeRun != null) {
-      final existing = latestByIssue[activeRun.issueNumber];
-      if (existing == null ||
-          activeRun.runId == 'pending' ||
-          activeRun.runId == existing.runId ||
-          !activeRun.startedAt.isBefore(existing.startedAt)) {
-        latestByIssue[activeRun.issueNumber] = activeRun;
-      }
-    }
+    final latestByIssue = _latestByIssue(
+      historyRuns: historyRuns,
+      activeRun: activeRun,
+    );
 
     final approved = <FactoryRun>[];
     final superseded = <FactoryRun>[];

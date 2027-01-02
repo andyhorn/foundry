@@ -4344,7 +4344,7 @@ final class FoundryTuiModel extends Model {
   /// approval summary, reason/question context, and the scrollable log tail.
   List<String> _buildRunDetailView(FactoryRun run, int w, int h) {
     final lines = <String>[];
-    final pill = _runStatusPill(run);
+    final icon = _runStatusIcon(run.outcome);
     final nodeLabel = _runCurrentNodeLabel(run);
     final leftMeta = <String>[
       if (nodeLabel != null) 'node: $nodeLabel',
@@ -4353,7 +4353,7 @@ final class FoundryTuiModel extends Model {
     final counters = _runCountersLabel(run);
     lines.add(
       _styledPad(
-        'RUN ${_runOutcomeTag(run.outcome).toUpperCase()} $pill · #${run.issueNumber} ${run.issueTitle} · ${run.runId}',
+        'RUN ${_runOutcomeTag(run.outcome).toUpperCase()} $icon · #${run.issueNumber} ${run.issueTitle} · ${run.runId}',
         w,
         _runOutcomeStyle(run.outcome),
       ),
