@@ -1,3 +1,5 @@
+import 'package:meta/meta.dart';
+
 import '../models/factory_state.dart';
 import '../models/issue.dart';
 import 'agent_graph.dart';
@@ -69,6 +71,11 @@ class RunScheduler {
   final Set<String> _activeRunIds = {};
   final Map<String, RunCancelToken> _activeCancelTokens = {};
   final Map<String, int> _activeIssues = {};
+
+  /// Reservation-time state captured in [_reserveSlot] (before the run is
+  /// persisted as [RunOutcome.running]) so [rollbackDispatch] can tell
+  /// whether `engine.run` made any progress before a dispatch failed.
+  final Map<String, _ReservationSnapshot> _reservationSnapshots = {};
 
   int get maxConcurrency =>
       (_maxConcurrentRuns?.call() ?? _engine.config.maxConcurrentRuns)
@@ -390,6 +397,7 @@ class RunScheduler {
     _activeRunIds.remove(runId);
     _activeCancelTokens.remove(runId);
     _activeIssues.remove(runId);
+    _reservationSnapshots.remove(runId);
   }
 
   /// Cleanly de-queues a persisted [RunOutcome.queued] run by deleting its
@@ -409,9 +417,68 @@ class RunScheduler {
     return runStore.delete(runId);
   }
 
-  /// Cancels an active run's token, or removes a queued run from the queue.
+  /// Rolls back a reserved dispatch that failed or was dropped before
+  /// `engine.run` made any progress.
   ///
-  /// Returns `true` if a running token was signalled or a queued run was stopped.
+  /// The progress check runs first: if the persisted run is missing, is no
+  /// longer [RunOutcome.running], has no reservation snapshot, or differs
+  /// from the snapshot in any captured field, `engine.run` has made progress
+  /// (or the run is already finalised) and this returns `false` without
+  /// touching any slot state, the cancel token, or the snapshot.
+  ///
+  /// Only on an exact no-progress match is the run reverted to
+  /// [RunOutcome.queued] (preserving every other field, including resume
+  /// checkpoints), all slot state is released, and `true` is returned so the
+  /// run can be re-dispatched via [nextToDispatch].
+  bool rollbackDispatch(String runId) {
+    final run = runStore.load(runId);
+    final snapshot = _reservationSnapshots[runId];
+    if (run == null || run.outcome != RunOutcome.running || snapshot == null) {
+      return false;
+    }
+    if (snapshot.currentNode != run.currentNode ||
+        snapshot.planLoops != run.planLoops ||
+        snapshot.buildLoops != run.buildLoops ||
+        snapshot.logCount != run.logs.length ||
+        snapshot.hasIssueBrief != (run.issueBrief != null) ||
+        snapshot.hasPlan != (run.plan != null) ||
+        !_nodeStatusesEqual(snapshot.nodeStatuses, run.nodeStatuses)) {
+      return false;
+    }
+    run.outcome = RunOutcome.queued;
+    runStore.save(run);
+    _activeRunIds.remove(runId);
+    _activeCancelTokens.remove(runId);
+    _activeIssues.remove(runId);
+    _reservationSnapshots.remove(runId);
+    return true;
+  }
+
+  static bool _nodeStatusesEqual(
+    Map<GraphNode, NodeStatus> a,
+    Map<GraphNode, NodeStatus> b,
+  ) {
+    // Compare over all nodes, treating a missing entry as pending: the
+    // persisted form (via FactoryRun.fromJson) fills missing nodes with
+    // pending, while a freshly built run may only carry explicit entries.
+    for (final node in GraphNode.values) {
+      if ((a[node] ?? NodeStatus.pending) !=
+          (b[node] ?? NodeStatus.pending)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Cancels a run.
+  ///
+  /// If an active cancel token exists, only the token is signalled and the
+  /// engine finalises the run via `finishCancelled`; no persisted state or
+  /// slot state is mutated here. Without a token, a persisted
+  /// [RunOutcome.queued] or [RunOutcome.running] run (e.g. orphaned after a
+  /// restart) is stopped via `engine.stopRun` and all slot state is released.
+  /// Any other outcome, or an unknown [runId], returns `false` with no
+  /// mutation.
   bool cancel(String runId) {
     final token = _activeCancelTokens[runId];
     if (token != null) {
@@ -419,11 +486,22 @@ class RunScheduler {
       return true;
     }
     final run = runStore.load(runId);
-    if (run != null && run.outcome == RunOutcome.queued) {
+    if (run != null &&
+        (run.outcome == RunOutcome.queued ||
+            run.outcome == RunOutcome.running)) {
       engine.stopRun(run);
+      markFinished(runId);
       return true;
     }
     return false;
+  }
+
+  /// Test seam: drops only the cancel token for [runId], leaving the
+  /// reservation (`_activeRunIds` / `_activeIssues`) in place, to construct
+  /// a reservation-bearing token-less state.
+  @visibleForTesting
+  void dropCancelTokenForTest(String runId) {
+    _activeCancelTokens.remove(runId);
   }
 
   /// Cancels every currently running execution token while leaving persisted
@@ -439,6 +517,7 @@ class RunScheduler {
     _activeRunIds.add(run.runId);
     _activeCancelTokens[run.runId] = token;
     _activeIssues[run.runId] = run.issueNumber;
+    _reservationSnapshots[run.runId] = _ReservationSnapshot.fromRun(run);
     return token;
   }
 
@@ -496,4 +575,39 @@ class RunScheduler {
   }
 
   static String _p2(int v) => v.toString().padLeft(2, '0');
+}
+
+/// Reservation-time snapshot of a run, captured before it is persisted as
+/// [RunOutcome.running]. Used by [RunScheduler.rollbackDispatch] to detect
+/// whether `engine.run` made progress after the slot was reserved.
+class _ReservationSnapshot {
+  _ReservationSnapshot({
+    required this.currentNode,
+    required this.nodeStatuses,
+    required this.planLoops,
+    required this.buildLoops,
+    required this.logCount,
+    required this.hasIssueBrief,
+    required this.hasPlan,
+  });
+
+  factory _ReservationSnapshot.fromRun(FactoryRun run) => _ReservationSnapshot(
+        currentNode: run.currentNode,
+        nodeStatuses: Map<GraphNode, NodeStatus>.unmodifiable(
+          Map<GraphNode, NodeStatus>.from(run.nodeStatuses),
+        ),
+        planLoops: run.planLoops,
+        buildLoops: run.buildLoops,
+        logCount: run.logs.length,
+        hasIssueBrief: run.issueBrief != null,
+        hasPlan: run.plan != null,
+      );
+
+  final GraphNode? currentNode;
+  final Map<GraphNode, NodeStatus> nodeStatuses;
+  final int planLoops;
+  final int buildLoops;
+  final int logCount;
+  final bool hasIssueBrief;
+  final bool hasPlan;
 }

@@ -1630,10 +1630,12 @@ class AgentGraphEngine {
     run.outcome = RunOutcome.held;
     run.reason = 'cancelled-by-user';
     run.completedAt = DateTime.now();
-    if (run.currentNode != null &&
-        run.nodeStatuses[run.currentNode!] == NodeStatus.running) {
-      run.nodeStatuses[run.currentNode!] = NodeStatus.failed;
+    for (final entry in run.nodeStatuses.entries.toList()) {
+      if (entry.value == NodeStatus.running) {
+        run.nodeStatuses[entry.key] = NodeStatus.failed;
+      }
     }
+    run.currentNode = null;
     run.log(wasQueued ? '✗ Removed from queue by user.' : '✗ Cancelled by user.');
     _persistSafe(run);
   }
