@@ -5,5 +5,5 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-dart analyze
-dart test
+fvm dart analyze
+fvm dart test
