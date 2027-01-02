@@ -2188,6 +2188,57 @@ void main() {
       expect(content, contains('Scroll run logs in the detail view'));
       expect(content, isNot(contains('embedded Run pane')));
     });
+
+    // Issue #35 audit: there is no distinct `TuiView.runs` / "Runs" view to
+    // rename to "Queue" — the enum only has chat/issues and the default view
+    // is Issues. Lock that premise and the rendered default-view label so a
+    // future rename is a deliberate change, not an accident.
+    test('default view is Issues with no standalone Runs view label', () {
+      expect(TuiView.values, [TuiView.chat, TuiView.issues]);
+      expect(TuiView.chat.label, 'Chat');
+      expect(TuiView.issues.label, 'Issues');
+
+      final model = buildModel();
+      expect(model.activeView, TuiView.issues);
+      expect(model.activeView.label, 'Issues');
+      expect(model.width, 104);
+      expect(model.height, 32);
+
+      final content = model.view().content;
+      expect(content, contains('ISSUES (2)'));
+      // No standalone Runs view label (the closed/unlisted-runs pane header
+      // and footer `w runs` hint are legitimate run wording, not a view).
+      expect(content, isNot(contains('RUNS (')));
+      expect(content, isNot(contains('Runs View')));
+      expect(content, isNot(contains('Return to Runs')));
+      expect(content, isNot(contains('QUEUE')));
+    });
+
+    test('pressing i returns focus to the default Issues view', () {
+      // From the closed/unlisted-runs pane with chat open but unfocused.
+      var model = buildModel().copyWith(
+        showChat: true,
+        chatFocused: false,
+        showClosedRuns: true,
+      );
+      final (returned, _) = model.update(charKey('i'));
+      model = returned as FoundryTuiModel;
+      expect(model.activeView, TuiView.issues);
+      expect(model.chatFocused, isFalse);
+      expect(model.showClosedRuns, isFalse);
+      expect(model.statusLine, 'Issues focused.');
+      expect(model.view().content, contains('ISSUES (2)'));
+      expect(model.view().content, isNot(contains('OTHER RUNS')));
+
+      // From the plain default view, i is a no-op focus return.
+      final (again, _) = model.update(charKey('i'));
+      final againModel = again as FoundryTuiModel;
+      expect(againModel.activeView, TuiView.issues);
+      expect(againModel.chatFocused, isFalse);
+      expect(againModel.showClosedRuns, isFalse);
+      expect(againModel.statusLine, 'Issues focused.');
+      expect(againModel.view().content, contains('ISSUES (2)'));
+    });
   });
 }
 
