@@ -66,11 +66,13 @@ dart run bin/foundry.dart -C /path/to/repo tui
 - `d`: Close selected issue (or clean worktree in Other Runs)
 - `D` (`Shift+D`): Delete selected issue or run (with `y/N` confirmation)
 - `t`: Triage selected issue
-- `r` / `Enter`: Pull issue into factory (or resume/retry an active non-terminal run)
+- `r`: Pull issue into factory (or resume/retry an active non-terminal run)
+- `Enter`: Open run details for the selected run (status, counters, stepper, logs); no-op when no run is selected
+- `Esc`: Close the run detail view and return to the list
+- `[` / `]` or `PgUp`/`PgDn`: Scroll logs in the run detail view (only while it is open)
 - `f`: Restart the active run for the selected issue
 - `x`: Stop the active run (or request changes when awaiting approval)
 - `a` / `m`: Approve / Approve & Merge (when awaiting approval)
-- `[` / `]` or `PgUp`/`PgDn`: Scroll logs in the embedded Run pane
 - `w`: Toggle closed/unlisted runs list
 - `P` (`Shift+P`): Bulk-prune stale runs (approved, superseded, closed-issue) & clean worktrees/branches (with `y/N` confirmation)
 
@@ -88,4 +90,4 @@ dart run bin/foundry.dart -C /path/to/repo tui
 - `Opt/Alt+Shift+←` / `Opt/Alt+Shift+→`: Resize left/right panes (when chat is visible)
 - `s`: Open Settings (provider, model, URL, timeout)
 - `?`: Toggle full keybindings help pane
-- `q` / `Ctrl+C`: Quit
+- `q` / `Ctrl+C`: Quit (asks for confirmation)

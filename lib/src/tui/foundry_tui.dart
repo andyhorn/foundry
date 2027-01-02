@@ -250,9 +250,10 @@ String spinnerFrameForTick(int tick) => _spinnerFrames[tick % _spinnerFrames.len
 /// Elm-style model powering Foundry's single-view terminal UI.
 ///
 /// The left ~2/3 stacks the navigable Issues list (with an inline AI summary
-/// caption for the highlighted issue) above the Issue detail and active Run
-/// pane. The right ~1/3 hosts a persistent Agent Chat pane. Press `w` to swap
-/// the Issues list to closed/unlisted runs.
+/// caption for the highlighted issue and each run's status rendered inline
+/// on its row) above the Issue detail. The right ~1/3 hosts a persistent
+/// Agent Chat pane. Press `w` to swap the Issues list to closed/unlisted
+/// runs, and Enter on a focused run to open its detail view.
 final class FoundryTuiModel extends Model {
   FoundryTuiModel({
     required this.engine,
@@ -287,7 +288,6 @@ final class FoundryTuiModel extends Model {
     this.formBuffer = '',
     this.pendingIssueTitle = '',
     this.historyRuns = const [],
-    this.workstreamIndex = 0,
     this.triageResults = const {},
     this.issueSummaries = const {},
     this.summaryLoadingIssues = const {},
@@ -315,6 +315,8 @@ final class FoundryTuiModel extends Model {
     this.resolvedRepo = '',
     this.eventQueue,
     this.runEventQueues = const {},
+    this.runDetailRunId,
+    this.showQuitConfirm = false,
   })  : scheduler = scheduler ?? RunScheduler(engine: engine),
         summaryCache = summaryCache ?? IssueSummaryCache(engine.repoPath),
         chatAgent = chatAgent ??
@@ -358,7 +360,6 @@ final class FoundryTuiModel extends Model {
   final String formBuffer;
   final String pendingIssueTitle;
   final List<FactoryRun> historyRuns;
-  final int workstreamIndex;
   final Map<int, TriageResult> triageResults;
   final Map<int, CachedIssueSummary> issueSummaries;
   final Set<int> summaryLoadingIssues;
@@ -386,6 +387,13 @@ final class FoundryTuiModel extends Model {
   final String resolvedRepo;
   final List<RunEvent>? eventQueue;
   final Map<String, List<RunEvent>> runEventQueues;
+
+  /// Run id whose detail view is currently open, or `null` when the list
+  /// view is shown. Set/cleared only via [copyWith].
+  final String? runDetailRunId;
+
+  /// Whether the quit-confirmation dialog is currently open.
+  final bool showQuitConfirm;
 
   FoundryTuiModel copyWith({
     TuiView? activeView,
@@ -419,7 +427,6 @@ final class FoundryTuiModel extends Model {
     String? formBuffer,
     String? pendingIssueTitle,
     List<FactoryRun>? historyRuns,
-    int? workstreamIndex,
     Map<int, TriageResult>? triageResults,
     Map<int, CachedIssueSummary>? issueSummaries,
     Set<int>? summaryLoadingIssues,
@@ -450,6 +457,9 @@ final class FoundryTuiModel extends Model {
     String? resolvedRepo,
     List<RunEvent>? eventQueue,
     Map<String, List<RunEvent>>? runEventQueues,
+    String? runDetailRunId,
+    bool clearRunDetailRunId = false,
+    bool? showQuitConfirm,
   }) =>
       FoundryTuiModel(
         engine: engine ?? this.engine,
@@ -486,7 +496,6 @@ final class FoundryTuiModel extends Model {
         formBuffer: formBuffer ?? this.formBuffer,
         pendingIssueTitle: pendingIssueTitle ?? this.pendingIssueTitle,
         historyRuns: historyRuns ?? this.historyRuns,
-        workstreamIndex: workstreamIndex ?? this.workstreamIndex,
         triageResults: triageResults ?? this.triageResults,
         issueSummaries: issueSummaries ?? this.issueSummaries,
         summaryLoadingIssues: summaryLoadingIssues ?? this.summaryLoadingIssues,
@@ -520,6 +529,10 @@ final class FoundryTuiModel extends Model {
         resolvedRepo: resolvedRepo ?? this.resolvedRepo,
         eventQueue: eventQueue ?? this.eventQueue,
         runEventQueues: runEventQueues ?? this.runEventQueues,
+        runDetailRunId: clearRunDetailRunId
+            ? null
+            : (runDetailRunId ?? this.runDetailRunId),
+        showQuitConfirm: showQuitConfirm ?? this.showQuitConfirm,
       );
 
   /// The current spinner frame, derived exclusively from [spinnerTick].
@@ -642,12 +655,6 @@ final class FoundryTuiModel extends Model {
       .where((r) => r.outcome == RunOutcome.awaitingApproval)
       .length;
 
-  FactoryRun? get selectedWorkstream {
-    final list = activeWorkstreams;
-    if (list.isEmpty) return null;
-    return list[workstreamIndex.clamp(0, list.length - 1)];
-  }
-
   /// Returns the latest non-approved run for [issueNumber], or `null` if none.
   FactoryRun? runForIssue(int issueNumber) => WorkstreamBoard.forIssue(
         issueNumber,
@@ -679,6 +686,25 @@ final class FoundryTuiModel extends Model {
   /// Currently focused run based on whether closed/unlisted runs are shown.
   FactoryRun? get focusedRun =>
       showClosedRuns ? selectedClosedRun : selectedIssueRun;
+
+  /// The latest run matching the opened detail view's runId, if any.
+  ///
+  /// Searches [historyRuns] and [activeRun] (the active run wins ties) so
+  /// the detail view always shows the freshest snapshot for the opened run.
+  /// Returns `null` when no detail view is open or the run has disappeared.
+  FactoryRun? get detailRun {
+    final id = runDetailRunId;
+    if (id == null) return null;
+    if (activeRun?.runId == id) return activeRun;
+    FactoryRun? latest;
+    for (final run in historyRuns) {
+      if (run.runId != id) continue;
+      if (latest == null || run.startedAt.isAfter(latest.startedAt)) {
+        latest = run;
+      }
+    }
+    return latest;
+  }
 
   /// Returns an immediate summary for [issue] from existing artifacts or cache,
   /// or `null` if none is available yet.
@@ -827,17 +853,11 @@ final class FoundryTuiModel extends Model {
 
       case _HistoryLoadedMsg(:final runs):
         final updated = copyWith(historyRuns: runs);
-        final ws = updated.activeWorkstreams;
-        final nextWsIdx =
-            ws.isEmpty ? 0 : workstreamIndex.clamp(0, ws.length - 1);
         final closed = updated.closedRuns;
         final nextClosedIdx =
             closed.isEmpty ? 0 : closedRunIndex.clamp(0, closed.length - 1);
         return (
-          updated.copyWith(
-            workstreamIndex: nextWsIdx,
-            closedRunIndex: nextClosedIdx,
-          ),
+          updated.copyWith(closedRunIndex: nextClosedIdx),
           null,
         );
 
@@ -1134,6 +1154,12 @@ final class FoundryTuiModel extends Model {
         );
 
       case KeyPressMsg():
+        if (showQuitConfirm) {
+          return _handleQuitConfirmKey(msg.key);
+        }
+        if (runDetailRunId != null) {
+          return _handleRunDetailKey(msg.key);
+        }
         if (pendingPrunePlan != null) {
           return _handlePruneConfirmKey(msg.key);
         }
@@ -1165,9 +1191,88 @@ final class FoundryTuiModel extends Model {
     return () => quit();
   }
 
+  /// Handles keys while the quit-confirmation dialog is open.
+  ///
+  /// `y`/`Enter` confirm through the existing quit path; `n`/`Esc`/`q`
+  /// dismiss the dialog preserving all other state; every other key
+  /// (including `Ctrl+C`) is ignored so the dialog cannot stack or reopen.
+  (Model, Cmd?) _handleQuitConfirmKey(String key) {
+    if (key == 'y' || key == 'Y' || key == 'enter') {
+      return (copyWith(showQuitConfirm: false), _quitCmd());
+    }
+    if (key == 'n' || key == 'N' || key == 'esc' || key == 'q') {
+      return (copyWith(showQuitConfirm: false), null);
+    }
+    return (this, null);
+  }
+
+  /// Human-readable reasons quitting now would lose work, or empty when idle.
+  ///
+  /// Covers active/awaiting runs, an unsent chat draft, busy operations, and
+  /// in-progress form/settings edits (the latter two only reachable via
+  /// direct state construction, since text-entry modes never open the dialog).
+  List<String> get quitAtRiskReasons {
+    final reasons = <String>[];
+    final atRisk = activeWorkstreams.where(
+      (r) =>
+          r.outcome == RunOutcome.running ||
+          r.outcome == RunOutcome.awaitingInput ||
+          r.outcome == RunOutcome.awaitingApproval,
+    );
+    for (final outcome in RunOutcome.values) {
+      final count = atRisk.where((r) => r.outcome == outcome).length;
+      if (count == 0) continue;
+      final label = switch (outcome) {
+        RunOutcome.running => 'running',
+        RunOutcome.awaitingInput => 'awaiting input',
+        RunOutcome.awaitingApproval => 'awaiting approval',
+        _ => outcome.name,
+      };
+      reasons.add('$count run${count == 1 ? '' : 's'} $label');
+    }
+    if (chatInput.isNotEmpty) reasons.add('unsent chat draft');
+    if (chatBusy) reasons.add('chat reply in progress');
+    if (isBusy) reasons.add('operation in progress');
+    if (issueFormMode != IssueFormMode.none) {
+      reasons.add('in-progress issue form');
+    }
+    if (settingsEditField != SettingsEditField.none) {
+      reasons.add('in-progress settings edit');
+    }
+    return reasons;
+  }
+
+  /// Handles keys while the run detail view is open.
+  ///
+  /// `Esc` closes only the detail view, preserving selection, scroll
+  /// offsets, chat history/draft, and all other state. `[`/`]` and
+  /// `PgUp`/`PgDn` scroll the log tail only. `q`/`Ctrl+C` delegate to the
+  /// quit-confirmation flow without clearing the detail flag. Every other
+  /// key is ignored.
+  (Model, Cmd?) _handleRunDetailKey(String key) {
+    switch (key) {
+      case 'esc':
+        return (copyWith(clearRunDetailRunId: true), null);
+      case '[' || 'pageup' || 'pgup':
+        return (
+          copyWith(logScrollOffset: (logScrollOffset + 4).clamp(0, 500)),
+          null,
+        );
+      case ']' || 'pagedown' || 'pgdown' || 'pgdn':
+        return (
+          copyWith(logScrollOffset: (logScrollOffset - 4).clamp(0, 500)),
+          null,
+        );
+      case 'q' || 'ctrl+c':
+        return (copyWith(showQuitConfirm: true), null);
+      default:
+        return (this, null);
+    }
+  }
+
   (Model, Cmd?) _handleDeleteRunConfirmKey(String key) {
+    if (key == 'ctrl+c') return (copyWith(showQuitConfirm: true), null);
     final run = pendingDeleteRun;
-    if (key == 'ctrl+c') return (this, _quitCmd());
     if (run == null) {
       return (copyWith(clearPendingDeleteRun: true), null);
     }
@@ -1191,8 +1296,8 @@ final class FoundryTuiModel extends Model {
   }
 
   (Model, Cmd?) _handlePruneConfirmKey(String key) {
+    if (key == 'ctrl+c') return (copyWith(showQuitConfirm: true), null);
     final plan = pendingPrunePlan;
-    if (key == 'ctrl+c') return (this, _quitCmd());
     if (plan == null || plan.isEmpty) {
       return (copyWith(clearPendingPrunePlan: true), null);
     }
@@ -1217,7 +1322,7 @@ final class FoundryTuiModel extends Model {
 
   (Model, Cmd?) _handleIssueFormKey(KeyPressMsg msg) {
     final key = msg.key;
-    if (key == 'ctrl+c') return (this, _quitCmd());
+    if (key == 'ctrl+c') return (copyWith(showQuitConfirm: true), null);
     if (key == 'esc') {
       return (
         copyWith(
@@ -1355,7 +1460,7 @@ final class FoundryTuiModel extends Model {
 
   (Model, Cmd?) _handleChatKey(KeyPressMsg msg) {
     final key = msg.key;
-    if (key == 'ctrl+c') return (this, _quitCmd());
+    if (key == 'ctrl+c') return (copyWith(showQuitConfirm: true), null);
     if (key == 'alt+shift+left' || key == 'shift+alt+left') {
       return (_resizePanes(-0.04), null);
     }
@@ -1540,7 +1645,7 @@ final class FoundryTuiModel extends Model {
 
     switch (key) {
       case 'q' || 'ctrl+c':
-        return (this, _quitCmd());
+        return (copyWith(showQuitConfirm: true), null);
 
       case 'alt+shift+left' || 'shift+alt+left':
         return (_resizePanes(-0.04), null);
@@ -1725,16 +1830,10 @@ final class FoundryTuiModel extends Model {
             : updated._maybeScheduleSummary();
 
       case '[' || 'pageup' || 'pgup':
-        return (
-          copyWith(logScrollOffset: (logScrollOffset + 4).clamp(0, 500)),
-          null,
-        );
-
       case ']' || 'pagedown' || 'pgdown':
-        return (
-          copyWith(logScrollOffset: (logScrollOffset - 4).clamp(0, 500)),
-          null,
-        );
+        // Log scrolling only applies while the run detail view is open;
+        // _handleRunDetailKey handles it there. No-op in the list view.
+        return (this, null);
 
       case 'n':
         if (!showClosedRuns && !isBusy) {
@@ -1872,6 +1971,22 @@ final class FoundryTuiModel extends Model {
         );
 
       case 'enter':
+        // Enter opens the run detail view when a run is focused and no
+        // other mode is active. Enter with no run selected is a no-op.
+        if (runDetailRunId == null &&
+            !chatFocused &&
+            issueFormMode == IssueFormMode.none &&
+            !showHelp &&
+            !showSettings &&
+            pendingDeleteRun == null &&
+            pendingPrunePlan == null &&
+            !showQuitConfirm) {
+          final run = focusedRun;
+          if (run != null) {
+            return (copyWith(runDetailRunId: run.runId), null);
+          }
+          return (this, null);
+        }
         if (showClosedRuns) {
           final run = selectedClosedRun;
           if (run == null || isBusy) return (this, null);
@@ -2462,7 +2577,7 @@ final class FoundryTuiModel extends Model {
 
   (Model, Cmd?) _handleSettingsKey(KeyPressMsg msg) {
     final key = msg.key;
-    if (key == 'ctrl+c') return (this, _quitCmd());
+    if (key == 'ctrl+c') return (copyWith(showQuitConfirm: true), null);
 
     if (settingsEditField != SettingsEditField.none) {
       if (key == 'esc') {
@@ -2599,7 +2714,10 @@ final class FoundryTuiModel extends Model {
     }
 
     switch (key) {
-      case 'esc' || 's' || 'q':
+      case 'q' || 'ctrl+c':
+        return (copyWith(showQuitConfirm: true), null);
+
+      case 'esc' || 's':
         return (
           copyWith(
             showSettings: false,
@@ -3221,11 +3339,15 @@ final class FoundryTuiModel extends Model {
     // Reserve header (1) + top rule (1) + bottom rule (1) + footer (1).
     final bodyHeight = (totalH - 4).clamp(4, totalH);
 
-    final bodyLines = showSettings
-        ? _buildSettingsPane(totalW, bodyHeight)
-        : showHelp
-            ? _buildHelpPane(totalW, bodyHeight)
-            : _buildMainView(totalW, bodyHeight);
+    final bodyLines = showQuitConfirm
+        ? _overlayQuitConfirm(totalW, bodyHeight)
+        : detailRun != null
+            ? _buildRunDetailView(detailRun!, totalW, bodyHeight)
+            : showSettings
+                ? _buildSettingsPane(totalW, bodyHeight)
+                : showHelp
+                    ? _buildHelpPane(totalW, bodyHeight)
+                    : _buildMainView(totalW, bodyHeight);
 
     final buf = StringBuffer()
       ..writeln(headerLine)
@@ -3236,43 +3358,50 @@ final class FoundryTuiModel extends Model {
     }
 
     final statusPrefix = statusLine.startsWith('Error:') ? '!' : '•';
-    final hintsText = pendingPrunePlan != null || pendingDeleteRun != null
-        ? 'y confirm · any key cancel'
-        : issueFormMode != IssueFormMode.none
-            ? issueFormMode == IssueFormMode.confirmDelete
+    final hintsText = showQuitConfirm
+        ? 'y / Enter confirm · n / Esc / q cancel'
+        : detailRun != null
+            ? '[ / ] PgUp/PgDn scroll logs · Esc back to list · q quit'
+            : pendingPrunePlan != null || pendingDeleteRun != null
                 ? 'y confirm · any key cancel'
-                : 'Enter continue · Esc cancel'
-            : showSettings
-                ? settingsEditField != SettingsEditField.none
-                    ? 'Enter apply · Esc cancel'
-                    : '↑/↓ select · Enter edit · m model · e effort · r refresh · Esc close'
-                : chatFocused
-                    ? '↑/↓ PgUp/PgDn scroll · Enter send · /clear · Tab/Esc issues'
-                    : showHelp
-                        ? '?/Esc close'
-                        : showClosedRuns
-                            ? switch (selectedClosedRun?.outcome) {
-                                RunOutcome.running || RunOutcome.queued =>
-                                  'x stop · w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
-                                RunOutcome.awaitingApproval =>
-                                  'a approve · m merge · x reject · w issues · ? help',
-                                final o? when o != RunOutcome.approved =>
-                                  'r resume · f restart · d clean · D del · P prune · w issues',
-                                _ =>
-                                  'w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · s settings · ? help',
-                              }
-                            : switch (selectedIssueRun?.outcome) {
-                                RunOutcome.running || RunOutcome.queued =>
-                                  '[ / ] scroll · x stop · w runs · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
-                                RunOutcome.awaitingApproval =>
-                                  'a approve · m merge · x reject · [ / ] scroll · ? help',
-                                final o? when o != RunOutcome.approved =>
-                                  AgentGraphEngine.canResume(selectedIssueRun!)
-                                      ? '[ / ] scroll · r resume · f restart · ${showChat ? 'c hide chat' : 'c chat'} · ? help'
-                                      : '[ / ] scroll · r retry · f restart · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
-                                _ =>
-                                  'n new · e edit · d close · w runs · P prune · ${showChat ? 'c hide chat' : 'c chat'} · s settings · ? help',
-                              };
+                : issueFormMode != IssueFormMode.none
+                    ? issueFormMode == IssueFormMode.confirmDelete
+                        ? 'y confirm · any key cancel'
+                        : 'Enter continue · Esc cancel'
+                    : showSettings
+                        ? settingsEditField != SettingsEditField.none
+                            ? 'Enter apply · Esc cancel'
+                            : '↑/↓ select · Enter edit · m model · e effort · r refresh · Esc close'
+                        : chatFocused
+                            ? '↑/↓ PgUp/PgDn scroll · Enter send · /clear · Tab/Esc issues'
+                            : showHelp
+                                ? '?/Esc close'
+                                : showClosedRuns
+                                    ? switch (selectedClosedRun?.outcome) {
+                                        RunOutcome.running ||
+                                            RunOutcome.queued =>
+                                          'x stop · w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
+                                        RunOutcome.awaitingApproval =>
+                                          'a approve · m merge · x reject · w issues · ? help',
+                                        final o? when o != RunOutcome.approved =>
+                                          'r resume · f restart · d clean · D del · P prune · w issues',
+                                        _ =>
+                                          'w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · s settings · ? help',
+                                      }
+                                    : switch (selectedIssueRun?.outcome) {
+                                        RunOutcome.running ||
+                                            RunOutcome.queued =>
+                                          'x stop · w runs · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
+                                        RunOutcome.awaitingApproval =>
+                                          'a approve · m merge · x reject · ? help',
+                                        final o? when o != RunOutcome.approved =>
+                                          AgentGraphEngine.canResume(
+                                                  selectedIssueRun!)
+                                              ? 'r resume · f restart · ${showChat ? 'c hide chat' : 'c chat'} · ? help'
+                                              : 'r retry · f restart · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
+                                        _ =>
+                                          'n new · e edit · d close · w runs · P prune · ${showChat ? 'c hide chat' : 'c chat'} · s settings · ? help',
+                                      };
 
     final statusMaxW = (totalW - hintsText.length - 4).clamp(10, totalW);
     final statusLeft = _truncate(' $statusPrefix $statusLine', statusMaxW);
@@ -3292,6 +3421,49 @@ final class FoundryTuiModel extends Model {
     );
   }
 
+  /// Centers the quit-confirmation modal in the body area.
+  ///
+  /// Shows a plain `Quit Foundry?` prompt when idle, or a warning naming the
+  /// work at risk when [quitAtRiskReasons] is non-empty.
+  List<String> _overlayQuitConfirm(int totalW, int bodyHeight) {
+    final reasons = quitAtRiskReasons;
+    final modalW = (totalW - 16).clamp(32, 56);
+    final innerW = modalW - 2;
+    final lines = <String>[
+      _styledPad(' Quit Foundry? ', innerW, _Palette.err),
+      '',
+      if (reasons.isEmpty)
+        _styledPad(' Are you sure you want to quit?', innerW, _Palette.muted)
+      else ...[
+        _styledPad(' Quitting now may lose work:', innerW, _Palette.warn),
+        for (final reason in reasons)
+          _styledPad('  • $reason', innerW, _Palette.warn),
+      ],
+      '',
+      _styledPad(' y / Enter: quit    n / Esc / q: cancel', innerW, _Palette.accent),
+    ];
+    final modalH = lines.length + 2;
+    final top = ((bodyHeight - modalH) / 2).floor().clamp(0, bodyHeight);
+    final left = ((totalW - modalW) / 2).floor().clamp(0, totalW);
+    final border = _Palette.border.render;
+    final modal = <String>[
+      border('┌${'─' * innerW}┐'),
+      for (final line in lines) '${border('│')}$line${border('│')}',
+      border('└${'─' * innerW}┘'),
+    ];
+    final out = <String>[];
+    for (var i = 0; i < bodyHeight; i++) {
+      final modalRow = i - top;
+      if (modalRow < 0 || modalRow >= modal.length) {
+        out.add(''.padRight(totalW));
+      } else {
+        final row = modal[modalRow];
+        out.add('${' ' * left}$row${' ' * (totalW - left - row.length).clamp(0, totalW)}');
+      }
+    }
+    return out;
+  }
+
   List<String> _buildMainView(int w, int h) {
     final formActive = issueFormMode != IssueFormMode.none;
     final mainH = formActive ? (h - 2).clamp(2, h) : h;
@@ -3303,18 +3475,18 @@ final class FoundryTuiModel extends Model {
           ? _buildChatPane(w, mainH, contextIssue: selectedIssue)
           : showClosedRuns
               ? _buildClosedRunsLeftPane(w, mainH)
-              : _buildIssuesListAndDetail(w, mainH, run: selectedIssueRun);
+              : _buildIssuesListAndDetail(w, mainH);
     } else if (!showChat) {
       rows = showClosedRuns
           ? _buildClosedRunsLeftPane(w, mainH)
-          : _buildIssuesListAndDetail(w, mainH, run: selectedIssueRun);
+          : _buildIssuesListAndDetail(w, mainH);
     } else {
       final leftW =
           (w * leftPaneRatio).floor().clamp(30, (w - 26).clamp(30, w));
       final rightW = (w - leftW - 3).clamp(22, w);
       final leftLines = showClosedRuns
           ? _buildClosedRunsLeftPane(leftW, mainH)
-          : _buildIssuesListAndDetail(leftW, mainH, run: selectedIssueRun);
+          : _buildIssuesListAndDetail(leftW, mainH);
       final rightLines = _buildChatPane(
         rightW,
         mainH,
@@ -3369,8 +3541,6 @@ final class FoundryTuiModel extends Model {
       ];
     }
 
-    final listH = (h * 0.45).floor().clamp(4, (h - 6).clamp(4, h));
-    final runH = (h - listH - 1).clamp(5, h);
     final lines = <String>[
       _styledPad(
         'OTHER RUNS (${runs.length})  [w/Esc back to issues]',
@@ -3381,25 +3551,22 @@ final class FoundryTuiModel extends Model {
     ];
 
     final clampedIdx = closedRunIndex.clamp(0, runs.length - 1);
-    for (var i = 0; i < runs.length && lines.length < listH; i++) {
+    for (var i = 0; i < runs.length && lines.length < h; i++) {
       final run = runs[i];
       final isSelected = i == clampedIdx;
       final cursor = isSelected ? '▸ ' : '  ';
-      final icon = _runStatusIcon(run.outcome);
-      final tag = _runOutcomeTag(run.outcome);
-      final text = '$cursor$icon #${run.issueNumber} ${run.issueTitle} [$tag]';
+      final text = _runRowText(
+        cursor: cursor,
+        identity: '#${run.issueNumber} ${run.issueTitle}',
+        run: run,
+        w: w,
+      );
       lines.add(
         isSelected
             ? _styledPad(text, w, _Palette.selectedRow)
             : _styledPad(text, w, _runOutcomeStyle(run.outcome)),
       );
     }
-
-    while (lines.length < listH) {
-      lines.add(''.padRight(w));
-    }
-    lines.add(_Palette.border.render('─' * w));
-    lines.addAll(_buildRunPane(selectedRun, w, runH));
     return lines;
   }
 
@@ -3424,16 +3591,17 @@ final class FoundryTuiModel extends Model {
       final isSelected = i == selectedIndex;
       final cursor = isSelected ? '▸ ' : '  ';
       final run = runForIssue(issue.number);
-      final runPrefix = run == null
-          ? ''
-          : '${_runStatusIcon(run.outcome)} ';
-      final runTag = run == null ? '' : ' [${_runOutcomeTag(run.outcome)}]';
       final unread = unreadByIssue[issue.number] ?? 0;
       final unreadTag = unread > 0 ? ' [💬$unread]' : '';
       final triage = triageResults[issue.number];
       final triageTag = triage != null ? ' [${triage.decision.name}]' : '';
-      final text =
-          '$cursor$runPrefix#${issue.number} ${issue.title}$runTag$unreadTag$triageTag';
+      final identity = '#${issue.number} ${issue.title}$unreadTag$triageTag';
+      final text = _runRowText(
+        cursor: cursor,
+        identity: identity,
+        run: run,
+        w: w,
+      );
       lines.add(
         isSelected
             ? _styledPad(text, w, _Palette.selectedRow)
@@ -3502,35 +3670,96 @@ final class FoundryTuiModel extends Model {
         RunOutcome.approved => _Palette.ok,
       };
 
-  List<String> _buildIssuesListAndDetail(int w, int h, {FactoryRun? run}) {
-    final showRunPane = run != null && h >= 18;
-    if (!showRunPane) {
-      final listH = (h * 0.55).floor().clamp(3, h);
-      final lines = _buildIssuesList(w, listH);
-      while (lines.length < listH) {
-        lines.add(''.padRight(w));
-      }
-      lines.add(_Palette.border.render('─' * w));
-      final detail = _buildIssueDetail(w, (h - listH - 1).clamp(1, h));
-      lines.addAll(detail);
-      return lines;
+  /// Status pill for a run row: spinner frame for running, labeled icon
+  /// otherwise (e.g. `✗ failed`, `⏸ awaiting`, `? input`).
+  String _runStatusPill(FactoryRun run) =>
+      '${_runStatusIcon(run.outcome)} ${_runOutcomeTag(run.outcome)}';
+
+  /// Short current-node label for [run], or `null` when no node is active.
+  String? _runCurrentNodeLabel(FactoryRun run) =>
+      run.currentNode == null ? null : _shortNodeLabel(run.currentNode);
+
+  /// Human-readable elapsed time for [run] (from [FactoryRun.completedAt]
+  /// when present, otherwise now).
+  String _runElapsedLabel(FactoryRun run) {
+    final end = run.completedAt ?? DateTime.now();
+    final d = end.difference(run.startedAt);
+    if (d.inDays > 0) return '${d.inDays}d ${d.inHours % 24}h';
+    if (d.inHours > 0) return '${d.inHours}h ${d.inMinutes % 60}m';
+    if (d.inMinutes > 0) return '${d.inMinutes}m';
+    return '${d.inSeconds}s';
+  }
+
+  /// `plan N · build M` counters, or `null` when neither loop has run.
+  String? _runCountersLabel(FactoryRun run) =>
+      (run.planLoops > 0 || run.buildLoops > 0)
+          ? 'plan ${run.planLoops} · build ${run.buildLoops}'
+          : null;
+
+  /// Contextual token shown on a run row when relevant: [FactoryRun.reason]
+  /// for failed/held, a pending-question marker for awaitingInput, and PR
+  /// number(s) for awaitingApproval.
+  String? _runContextualToken(FactoryRun run) => switch (run.outcome) {
+        RunOutcome.failed || RunOutcome.held =>
+          (run.reason != null && run.reason!.isNotEmpty) ? run.reason : null,
+        RunOutcome.awaitingInput =>
+          run.pendingQuestion != null ? '? awaiting input' : null,
+        RunOutcome.awaitingApproval => run.prs.isEmpty
+            ? null
+            : run.prs.length == 1
+                ? 'PR #${run.prs.first.number}'
+                : 'PRs ${run.prs.map((p) => '#${p.number}').join(', ')}',
+        _ => null,
+      };
+
+  /// Builds a pill-first list row: cursor, status pill, identity, then
+  /// trailing tokens (elapsed, current node, counters, contextual token).
+  ///
+  /// When the row exceeds [w], trailing tokens are dropped in the order
+  /// contextual token, counters, node, elapsed, and only then is the
+  /// identity truncated — the status pill is never truncated away.
+  String _runRowText({
+    required String cursor,
+    required String identity,
+    required FactoryRun? run,
+    required int w,
+  }) {
+    if (run == null) return _pad('$cursor$identity', w);
+    final pill = _runStatusPill(run);
+    final prefix = '$cursor$pill ';
+    if (prefix.length >= w) return _pad(pill, w);
+    final kept = <String?>[
+      _runContextualToken(run),
+      _runCountersLabel(run),
+      _runCurrentNodeLabel(run),
+      _runElapsedLabel(run),
+    ].whereType<String>().toList();
+    String assemble(String id) {
+      final suffix = kept.isEmpty ? '' : ' · ${kept.join(' · ')}';
+      return '$prefix$id$suffix';
     }
 
-    final listH = (h * 0.32).floor().clamp(4, h - 12);
-    final detailH = (h * 0.28).floor().clamp(4, h - listH - 7);
-    final runH = (h - listH - detailH - 2).clamp(5, h);
+    var text = assemble(identity);
+    while (text.length > w && kept.isNotEmpty) {
+      kept.removeAt(0);
+      text = assemble(identity);
+    }
+    if (text.length > w) {
+      final idBudget = (w - prefix.length).clamp(1, w);
+      text = '$prefix${_truncate(identity, idBudget)}';
+    }
+    return _pad(text, w);
+  }
+
+  List<String> _buildIssuesListAndDetail(int w, int h) {
+    final listH = (h * 0.55).floor().clamp(3, h);
     final lines = _buildIssuesList(w, listH);
     while (lines.length < listH) {
       lines.add(''.padRight(w));
     }
     lines.add(_Palette.border.render('─' * w));
-    final detail = _buildIssueDetail(w, detailH);
+    final detail = _buildIssueDetail(w, (h - listH - 1).clamp(1, h));
     lines.addAll(detail);
-    while (lines.length < listH + 1 + detailH) {
-      lines.add(''.padRight(w));
-    }
-    lines.add(_Palette.border.render('─' * w));
-    lines.addAll(_buildRunPane(run, w, runH));
     return lines;
   }
 
@@ -3737,13 +3966,48 @@ final class FoundryTuiModel extends Model {
     return lines;
   }
 
-  List<String> _buildRunPane(FactoryRun run, int w, int h) {
+  /// Full-screen run detail view, opened with Enter on a focused run.
+  ///
+  /// Shows the status pill/outcome, current node, elapsed time, plan/build
+  /// counters, pipeline stepper/node checklist, progress bar, approval
+  /// summary, reason/question context, and the scrollable log tail.
+  List<String> _buildRunDetailView(FactoryRun run, int w, int h) {
     final lines = <String>[];
-    final reasonSuffix =
-        run.reason != null && run.reason!.isNotEmpty ? ' · ${run.reason}' : '';
-    final header =
-        'RUN ${run.outcome.name.toUpperCase()} · plan ${run.planLoops} · build ${run.buildLoops}$reasonSuffix';
-    lines.add(_styledPad(header, w, _runOutcomeStyle(run.outcome)));
+    final pill = _runStatusPill(run);
+    final nodeLabel = _runCurrentNodeLabel(run);
+    final counters = _runCountersLabel(run);
+    final meta = <String>[
+      if (nodeLabel != null) 'node: $nodeLabel',
+      'elapsed ${_runElapsedLabel(run)}',
+      if (counters != null) counters,
+    ].join(' · ');
+    lines.add(
+      _styledPad(
+        'RUN ${_runOutcomeTag(run.outcome).toUpperCase()} $pill · #${run.issueNumber} ${run.issueTitle} · ${run.runId}',
+        w,
+        _runOutcomeStyle(run.outcome),
+      ),
+    );
+    if (meta.isNotEmpty) {
+      lines.add(_styledPad(' $meta', w, _Palette.muted));
+    }
+    if (run.outcome == RunOutcome.failed || run.outcome == RunOutcome.held) {
+      if (run.reason != null && run.reason!.isNotEmpty) {
+        lines.add(_styledPad(' Reason: ${run.reason}', w, _Palette.err));
+      }
+    }
+    if (run.outcome == RunOutcome.awaitingInput &&
+        run.pendingQuestion != null) {
+      lines.add(_styledPad('── Pending Question ──', w, _Palette.sectionTitle));
+      for (final line in _wrap(run.pendingQuestion!.message, w)) {
+        if (lines.length >= h - 2) break;
+        lines.add(_styledPad(' $line', w, _Palette.warn));
+      }
+      for (var i = 0; i < run.pendingQuestion!.options.length; i++) {
+        if (lines.length >= h - 2) break;
+        lines.add(_styledPad('  ${i + 1}) ${run.pendingQuestion!.options[i]}', w, _Palette.muted));
+      }
+    }
 
     if (run.outcome == RunOutcome.awaitingApproval) {
       lines.addAll(_buildApprovalSummaryLines(run, w, h - lines.length));
@@ -3778,6 +4042,20 @@ final class FoundryTuiModel extends Model {
           lines.add(_styledPad(' $icon ${node.label}$arrow', w, style));
         }
       }
+    }
+
+    // Progress bar: fraction of nodes passed (or running).
+    if (lines.length < h - 1) {
+      final done = run.nodeStatuses.values
+          .where((s) => s == NodeStatus.passed || s == NodeStatus.running)
+          .length;
+      final total = GraphNode.values.length;
+      final barW = (w - 12).clamp(8, 40);
+      final filled = (done * barW / total).round().clamp(0, barW);
+      final bar = '${'█' * filled}${'░' * (barW - filled)}';
+      lines.add(
+        _styledPad(' Progress $bar $done/$total', w, _Palette.muted),
+      );
     }
 
     final partitioned = _partitionRunLogs(logsForRun(run));
@@ -3869,8 +4147,13 @@ final class FoundryTuiModel extends Model {
     if (run.prs.isEmpty) {
       addLine(_styledPad('  (none opened yet)', w, _Palette.muted));
     } else {
+      final prReview =
+          run.reviews.where((r) => r.node == GraphNode.prReview).lastOrNull;
       for (final pr in run.prs) {
-        addLine(_pad('  #${pr.number} ${pr.title}', w));
+        final state = prReview == null
+            ? 'open'
+            : (prReview.approved ? 'approved' : 'changes requested');
+        addLine(_pad('  #${pr.number} ${pr.title} ($state)', w));
         addLine(
           _styledPad(
             '    ${pr.headBranch} → ${pr.baseBranch}',
@@ -4089,11 +4372,13 @@ final class FoundryTuiModel extends Model {
       _pad('  d             Close issue (or clean worktree in Other Runs)', w),
       _pad('  D (Shift+D)   Delete issue or run (with y/N confirm)', w),
       _pad('  t             Triage selected issue', w),
-      _pad('  r / Enter     Pull issue into factory (or resume/retry)', w),
+      _pad('  r             Pull issue into factory (or resume/retry)', w),
+      _pad('  Enter         Open run details (no-op when no run selected)', w),
+      _pad('  Esc           Close run details and return to the list', w),
+      _pad('  [ / ]         Scroll run logs in the detail view (PgUp/PgDn)', w),
       _pad('  f             Restart active run for selected issue', w),
       _pad('  x             Stop active run (or reject awaiting)', w),
       _pad('  a / m         Approve / Merge (awaitingApproval)', w),
-      _pad('  [ / ]         Scroll run logs (PgUp/PgDn)', w),
       _pad('  w             Toggle closed/unlisted runs list', w),
       _pad('  P (Shift+P)   Prune stale runs & worktrees (y/N)', w),
       ''.padRight(w),
@@ -4112,7 +4397,7 @@ final class FoundryTuiModel extends Model {
       _pad('  Opt+Shift+←/→   Resize left/right panes', w),
       _pad('  s               Open Settings (provider, model, URL, timeout)', w),
       _pad('  ?               Toggle this help pane', w),
-      _pad('  q / Ctrl+C      Quit Foundry', w),
+      _pad('  q / Ctrl+C      Quit Foundry (asks for confirmation)', w),
     ];
     return lines.take(h).toList();
   }

@@ -12,6 +12,7 @@ void main() {
     FactoryRun? activeRun,
     TuiView activeView = TuiView.issues,
     bool showClosedRuns = false,
+    void Function()? onQuit,
   }) {
     final tempDir = Directory.systemTemp.createTempSync('foundry_tui_test_');
     addTearDown(() {
@@ -51,8 +52,12 @@ void main() {
       historyRuns: history ?? const [],
       activeRun: activeRun,
       resolvedRepo: 'example/foundry-demo',
+      onQuit: onQuit,
     );
   }
+
+  String spinnerFrame(int tick) =>
+      const ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][tick % 10];
 
   KeyPressMsg charKey(String ch) =>
       KeyPressMsg(TeaKey(code: KeyCode.rune, text: ch));
@@ -367,15 +372,17 @@ void main() {
       expect(delCmd, isNotNull);
     });
 
-    test('scrolls logs with [ and ]', () {
+    test('[ and ] are no-ops when the detail view is closed', () {
       var model = buildModel().copyWith(activeView: TuiView.issues);
-      final (up, _) = model.update(charKey('['));
+      final (up, upCmd) = model.update(charKey('['));
       model = up as FoundryTuiModel;
-      expect(model.logScrollOffset, 4);
+      expect(model.logScrollOffset, 0);
+      expect(upCmd, isNull);
 
-      final (down, _) = model.update(charKey(']'));
+      final (down, downCmd) = model.update(charKey(']'));
       model = down as FoundryTuiModel;
       expect(model.logScrollOffset, 0);
+      expect(downCmd, isNull);
     });
 
     test('plans and confirms bulk prune with P on Chat view', () {
@@ -499,7 +506,14 @@ void main() {
       final content = model.view().content;
       expect(content, contains('⏸ 1 awaiting'));
       expect(content, contains('#42'));
-      expect(content, contains('[m] Approve & Merge'));
+      // The approval summary lives in the Enter detail view, not the list.
+      expect(content, isNot(contains('[m] Approve & Merge')));
+      final (opened, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.enter)),
+      );
+      final detailModel = opened as FoundryTuiModel;
+      expect(detailModel.runDetailRunId, run.runId);
+      expect(detailModel.view().content, contains('[m] Approve & Merge'));
 
       final (merging, mergeCmd) = model.update(charKey('m'));
       final busy = merging as FoundryTuiModel;
@@ -641,7 +655,7 @@ void main() {
       model = down as FoundryTuiModel;
       expect(model.selectedClosedRun?.runId, 'run-awaiting');
 
-      // Select failed run -> Run pane displays failure reason.
+      // Select failed run -> its reason renders inline on the row.
       final (downFailed, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.down)));
       model = downFailed as FoundryTuiModel;
       expect(model.selectedClosedRun?.runId, 'run-failed');
@@ -1361,7 +1375,7 @@ void main() {
       expect(model.showSettings, isFalse);
     });
 
-    test('renders embedded Run pane in Issues with indicators and per-run logs',
+    test('renders run status inline in Issues rows without an embedded pane',
         () {
       final run1 = FactoryRun(
         runId: 'run-issue-1',
@@ -1396,27 +1410,31 @@ void main() {
         activeView: TuiView.issues,
       );
 
-      // Selected issue #1 has a failed run -> Run pane and indicator visible.
+      // Selected issue #1 has a failed run -> pill, counters, and reason
+      // render inline on the row; no embedded pane content is shown.
       final rendered1 = model.view().content;
-      expect(rendered1, contains('[failed]'));
-      expect(rendered1, contains('RUN FAILED'));
-      expect(rendered1, contains('issue 1 log line'));
-      expect(rendered1, contains('plan 2'));
-      expect(rendered1, contains('build 1'));
+      expect(rendered1, contains('✗ failed'));
+      expect(rendered1, contains('plan 2 · build 1'));
+      expect(rendered1, contains('tests failed'));
+      expect(rendered1, isNot(contains('RUN FAILED')));
+      expect(rendered1, isNot(contains('issue 1 log line')));
 
-      // With chat pane open at tall height, Run pane stays stacked on left.
+      // With chat pane open at tall height, still no embedded pane.
       model = model.copyWith(showChat: true, height: 34, width: 110);
       final renderedSideChat = model.view().content;
       expect(renderedSideChat, contains('AGENT CHAT'));
-      expect(renderedSideChat, contains('RUN FAILED'));
+      expect(renderedSideChat, isNot(contains('RUN FAILED')));
+      expect(renderedSideChat, isNot(contains('issue 1 log line')));
 
-      // At very small height with chat pane open, Run pane hides gracefully.
+      // At very small height with chat pane open, the list still shows the
+      // inline pill and no pane content appears.
       model = model.copyWith(height: 16);
       final renderedSmall = model.view().content;
       expect(renderedSmall, contains('AGENT CHAT'));
+      expect(renderedSmall, contains('✗ failed'));
       expect(renderedSmall, isNot(contains('RUN FAILED')));
 
-      // Selecting issue #2 (approved run) hides the Run pane and resets scroll.
+      // Selecting issue #2 (approved run) shows no run row and resets scroll.
       model = model.copyWith(showChat: false, height: 32, logScrollOffset: 4);
       final (movedDown, _) = model.update(KeyPressMsg(TeaKey(code: KeyCode.down)));
       model = movedDown as FoundryTuiModel;
@@ -1462,7 +1480,20 @@ void main() {
         history: [running],
       ).copyWith(width: 120, height: 44, showChat: true);
 
-      final content = model.view().content;
+      // The list view shows the running pill inline and no pane content.
+      final listContent = model.view().content;
+      expect(listContent, contains('running'));
+      expect(listContent, isNot(contains('RUN RUNNING')));
+      expect(listContent, isNot(contains('last tool:')));
+      expect(listContent, isNot(contains('▶ Build')));
+
+      // Enter opens the detail view with the compacted log tail.
+      final (opened, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.enter)),
+      );
+      final detailModel = opened as FoundryTuiModel;
+      expect(detailModel.runDetailRunId, 'run-tools');
+      final content = detailModel.view().content;
       expect(content, contains('RUN RUNNING'));
       expect(content, contains('last tool: run_command (3 calls)'));
       // Tool lines are omitted from the log list itself.
@@ -1487,19 +1518,8 @@ void main() {
         plainLines.any((l) => l.contains('Scope') && l.contains('Plan Rev')),
         isTrue,
       );
-      // Every body row containing the pane divider keeps it aligned at the same column.
-      final dividerPositions = plainLines
-          .skip(2)
-          .where((l) => l.contains('│'))
-          .map((l) => l.indexOf('│'))
-          .toSet();
-      expect(dividerPositions.length, 1);
       // Persisted run.logs remain untouched.
       expect(running.logs.length, 5);
-
-      // Chat Workstreams card still shows the latest tool line.
-      final chatModel = model.copyWith(activeView: TuiView.chat);
-      expect(chatModel.view().content, contains('tool: run_command'));
 
       // Single tool call uses singular grammar.
       final oneTool = FactoryRun(
@@ -1518,7 +1538,7 @@ void main() {
       final oneToolModel = buildModel(
         activeView: TuiView.issues,
         history: [oneTool],
-      ).copyWith(width: 120, height: 44);
+      ).copyWith(width: 120, height: 44, runDetailRunId: 'run-one-tool');
       expect(oneToolModel.view().content, contains('last tool: read_file (1 call)'));
 
       // Non-running outcome hides last tool line and still omits tool logs.
@@ -1542,7 +1562,7 @@ void main() {
       final failedModel = buildModel(
         activeView: TuiView.issues,
         history: [failed],
-      ).copyWith(width: 120, height: 44);
+      ).copyWith(width: 120, height: 44, runDetailRunId: 'run-failed-tools');
       final failedContent = failedModel.view().content;
       expect(failedContent, contains('RUN FAILED'));
       expect(failedContent, isNot(contains('last tool:')));
@@ -1682,6 +1702,491 @@ void main() {
       final content = model.view().content;
       expect(content, contains('Scroll chat history 1 line'));
       expect(content, contains('Scroll chat history 4 lines'));
+    });
+
+    group('run detail view', () {
+      FactoryRun makeRun({
+        required String runId,
+        required int issueNumber,
+        RunOutcome outcome = RunOutcome.running,
+        DateTime? startedAt,
+        DateTime? completedAt,
+        GraphNode? currentNode,
+        int planLoops = 0,
+        int buildLoops = 0,
+        String? reason,
+        PendingQuestion? pendingQuestion,
+        List<PrRecord> prs = const [],
+        List<ReviewVerdict> reviews = const [],
+        List<String> logs = const [],
+        Map<GraphNode, NodeStatus>? nodeStatuses,
+      }) =>
+          FactoryRun(
+            runId: runId,
+            repo: 'example/foundry-demo',
+            issueNumber: issueNumber,
+            issueTitle: 'Issue #$issueNumber',
+            branch: 'foundry/$runId',
+            baseBranch: 'main',
+            worktreePath: '/tmp/$runId',
+            startedAt: startedAt ?? DateTime(2026, 12, 31, 10),
+            completedAt: completedAt,
+            outcome: outcome,
+            currentNode: currentNode,
+            planLoops: planLoops,
+            buildLoops: buildLoops,
+            reason: reason,
+            pendingQuestion: pendingQuestion,
+            prs: prs,
+            reviews: reviews,
+            logs: logs,
+            nodeStatuses: nodeStatuses,
+          );
+
+      String plain(FoundryTuiModel model) => model
+          .view()
+          .content
+          .replaceAll(RegExp(r'\x1B\[[0-9;]*m'), '');
+
+      test('list rows render status inline without selection', () {
+        final running = makeRun(
+          runId: 'run-1',
+          issueNumber: 1,
+          currentNode: GraphNode.build,
+          planLoops: 2,
+          buildLoops: 1,
+          startedAt: DateTime(2026, 12, 31, 10),
+          completedAt: DateTime(2026, 12, 31, 11, 30),
+        );
+        final failed = makeRun(
+          runId: 'run-2',
+          issueNumber: 2,
+          outcome: RunOutcome.failed,
+          reason: 'tests failed',
+          startedAt: DateTime(2026, 12, 31, 10),
+          completedAt: DateTime(2026, 12, 31, 10, 5),
+        );
+        final model = buildModel(history: [running, failed])
+            .copyWith(selectedIndex: 0, spinnerTick: 3);
+        final content = plain(model);
+        // Both rows show their pill even though only #1 is selected.
+        expect(content, contains('running'));
+        expect(content, contains('✗ failed'));
+        // Running row: spinner, current node, elapsed, counters.
+        expect(content, contains(spinnerFrame(3)));
+        expect(content, contains('Build'));
+        expect(content, contains('1h 30m'));
+        expect(content, contains('plan 2 · build 1'));
+        // Failed row: reason token.
+        expect(content, contains('tests failed'));
+        // No embedded pane content.
+        expect(content, isNot(contains('RUN running')));
+        expect(content, isNot(contains('Recent Logs')));
+      });
+
+      test('awaitingInput and awaitingApproval rows show contextual tokens',
+          () {
+        final awaitingInput = makeRun(
+          runId: 'run-input',
+          issueNumber: 1,
+          outcome: RunOutcome.awaitingInput,
+          pendingQuestion: PendingQuestion(
+            id: 'q1',
+            node: GraphNode.plan,
+            role: 'planner',
+            message: 'Which database should we use?',
+            options: const ['Postgres', 'SQLite'],
+            askedAt: DateTime(2026, 12, 31, 10),
+          ),
+        );
+        final awaitingApproval = makeRun(
+          runId: 'run-approval',
+          issueNumber: 2,
+          outcome: RunOutcome.awaitingApproval,
+          prs: const [
+            PrRecord(
+              number: 42,
+              title: 'First PR',
+              url: 'https://example.com/pr/42',
+              headBranch: 'foundry/run-approval',
+              baseBranch: 'main',
+            ),
+            PrRecord(
+              number: 43,
+              title: 'Second PR',
+              url: 'https://example.com/pr/43',
+              headBranch: 'foundry/run-approval-2',
+              baseBranch: 'main',
+            ),
+          ],
+        );
+        final model = buildModel(history: [awaitingInput, awaitingApproval]);
+        final content = plain(model);
+        expect(content, contains('? input'));
+        expect(content, contains('? awaiting input'));
+        expect(content, contains('⏸ awaiting'));
+        expect(content, contains('PRs #42, #43'));
+      });
+
+      test('pill survives narrow widths', () {
+        final failed = makeRun(
+          runId: 'run-narrow',
+          issueNumber: 1,
+          outcome: RunOutcome.failed,
+          reason: 'a very long failure reason that should be dropped first',
+          planLoops: 3,
+          buildLoops: 2,
+          startedAt: DateTime(2026, 12, 31, 10),
+          completedAt: DateTime(2026, 12, 31, 10, 1),
+        );
+        final model = buildModel(history: [failed]).copyWith(width: 24);
+        final content = plain(model);
+        expect(content, contains('✗ failed'));
+        expect(content, isNot(contains('a very long failure reason')));
+      });
+
+      test('Enter opens the detail view with status, counters, and logs', () {
+        final run = makeRun(
+          runId: 'run-detail',
+          issueNumber: 1,
+          currentNode: GraphNode.build,
+          planLoops: 2,
+          buildLoops: 1,
+          startedAt: DateTime(2026, 12, 31, 10),
+          completedAt: DateTime(2026, 12, 31, 11, 30),
+          nodeStatuses: {
+            GraphNode.issueReview: NodeStatus.passed,
+            GraphNode.plan: NodeStatus.passed,
+            GraphNode.build: NodeStatus.running,
+          },
+          logs: ['[10:00:01] ▶ Build', '[10:00:02] slice 1/2: core'],
+        );
+        var model = buildModel(history: [run]);
+        final (opened, cmd) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.enter)),
+        );
+        model = opened as FoundryTuiModel;
+        expect(model.runDetailRunId, 'run-detail');
+        expect(cmd, isNull);
+        final content = plain(model);
+        expect(content, contains('RUN RUNNING'));
+        expect(content, contains('node: Build'));
+        expect(content, contains('1h 30m'));
+        expect(content, contains('plan 2 · build 1'));
+        expect(content, contains('Progress'));
+        expect(content, contains('▶ Build'));
+        expect(content, contains('slice 1/2: core'));
+        expect(content, contains('Recent Logs'));
+        expect(content, contains('Esc back to list'));
+      });
+
+      test('Enter with no run selected does nothing', () {
+        var model = buildModel();
+        final (after, cmd) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.enter)),
+        );
+        model = after as FoundryTuiModel;
+        expect(model.runDetailRunId, isNull);
+        expect(model.isBusy, isFalse);
+        expect(cmd, isNull);
+      });
+
+      test('detail view shows failed reason and awaitingInput question', () {
+        final failed = makeRun(
+          runId: 'run-failed-detail',
+          issueNumber: 1,
+          outcome: RunOutcome.failed,
+          reason: 'verify failed',
+        );
+        final failedModel = buildModel(history: [failed])
+            .copyWith(runDetailRunId: 'run-failed-detail');
+        expect(plain(failedModel), contains('Reason: verify failed'));
+
+        final awaitingInput = makeRun(
+          runId: 'run-input-detail',
+          issueNumber: 1,
+          outcome: RunOutcome.awaitingInput,
+          pendingQuestion: PendingQuestion(
+            id: 'q1',
+            node: GraphNode.plan,
+            role: 'planner',
+            message: 'Which database should we use?',
+            options: const ['Postgres', 'SQLite'],
+            askedAt: DateTime(2026, 12, 31, 10),
+          ),
+        );
+        final inputModel = buildModel(history: [awaitingInput])
+            .copyWith(runDetailRunId: 'run-input-detail');
+        final inputContent = plain(inputModel);
+        expect(inputContent, contains('Pending Question'));
+        expect(inputContent, contains('Which database should we use?'));
+        expect(inputContent, contains('1) Postgres'));
+      });
+
+      test('detail view shows approval summary with PR numbers and states', () {
+        final run = makeRun(
+          runId: 'run-approval-detail',
+          issueNumber: 1,
+          outcome: RunOutcome.awaitingApproval,
+          prs: const [
+            PrRecord(
+              number: 42,
+              title: 'First PR',
+              url: 'https://example.com/pr/42',
+              headBranch: 'foundry/run-approval-detail',
+              baseBranch: 'main',
+            ),
+          ],
+          reviews: const [
+            ReviewVerdict(
+              node: GraphNode.prReview,
+              approved: true,
+              summary: 'Looks good.',
+            ),
+          ],
+        );
+        final model = buildModel(history: [run])
+            .copyWith(runDetailRunId: 'run-approval-detail');
+        final content = plain(model);
+        expect(content, contains('#42 First PR (approved)'));
+        expect(content, contains('Pull Requests (1)'));
+        expect(content, contains('PR Review Verdict (APPROVED)'));
+      });
+
+      test('detailRun resolves the latest run for the opened runId', () {
+        final older = makeRun(
+          runId: 'run-dup',
+          issueNumber: 1,
+          outcome: RunOutcome.failed,
+          startedAt: DateTime(2026, 12, 31, 10),
+        );
+        final newer = makeRun(
+          runId: 'run-dup',
+          issueNumber: 1,
+          outcome: RunOutcome.running,
+          startedAt: DateTime(2026, 12, 31, 11),
+        );
+        final model = buildModel(history: [older, newer])
+            .copyWith(runDetailRunId: 'run-dup');
+        expect(model.detailRun?.outcome, RunOutcome.running);
+        expect(model.detailRun?.startedAt, DateTime(2026, 12, 31, 11));
+        // Active run wins over history for the same id.
+        final activeModel = buildModel(history: [older, newer], activeRun: newer)
+            .copyWith(runDetailRunId: 'run-dup');
+        expect(identical(activeModel.detailRun, newer), isTrue);
+        // Missing run falls back to the list without crashing.
+        final missing = buildModel(history: [older])
+            .copyWith(runDetailRunId: 'nope');
+        expect(missing.detailRun, isNull);
+        expect(plain(missing), contains('ISSUES (2)'));
+      });
+
+      test('Esc closes the detail view preserving all other state', () {
+        final run = makeRun(runId: 'run-esc', issueNumber: 1);
+        var model = buildModel(history: [run]).copyWith(
+          selectedIndex: 0,
+          closedRunIndex: 0,
+          chatMessages: const [ChatMessage(sender: 'you', text: 'kept')],
+          chatInput: 'draft',
+          chatScrollOffset: 2,
+          logScrollOffset: 4,
+          spinnerTick: 5,
+          statusLine: 'Custom status',
+        );
+        final (opened, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.enter)),
+        );
+        model = opened as FoundryTuiModel;
+        expect(model.runDetailRunId, 'run-esc');
+        final (closed, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.escape)),
+        );
+        model = closed as FoundryTuiModel;
+        expect(model.runDetailRunId, isNull);
+        expect(model.selectedIndex, 0);
+        expect(model.closedRunIndex, 0);
+        expect(model.chatMessages, hasLength(1));
+        expect(model.chatInput, 'draft');
+        expect(model.chatScrollOffset, 2);
+        expect(model.logScrollOffset, 4);
+        expect(model.spinnerTick, 5);
+        expect(model.statusLine, 'Custom status');
+        expect(plain(model), contains('ISSUES (2)'));
+      });
+
+      test('[ / ] and PgUp/PgDn are no-ops when the detail view is closed', () {
+        var model = buildModel().copyWith(logScrollOffset: 4);
+        for (final key in [
+          charKey('['),
+          charKey(']'),
+          KeyPressMsg(TeaKey(code: KeyCode.pageUp)),
+          KeyPressMsg(TeaKey(code: KeyCode.pageDown)),
+        ]) {
+          final (after, cmd) = model.update(key);
+          model = after as FoundryTuiModel;
+          expect(model.logScrollOffset, 4);
+          expect(cmd, isNull);
+        }
+      });
+
+      test('[ / ] and PgUp/PgDn scroll the log tail only while open', () {
+        final run = makeRun(runId: 'run-scroll', issueNumber: 1);
+        var model = buildModel(history: [run])
+            .copyWith(runDetailRunId: 'run-scroll');
+        final (up, _) = model.update(charKey('['));
+        model = up as FoundryTuiModel;
+        expect(model.logScrollOffset, 4);
+        final (pgUp, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.pageUp)),
+        );
+        model = pgUp as FoundryTuiModel;
+        expect(model.logScrollOffset, 8);
+        final (down, _) = model.update(charKey(']'));
+        model = down as FoundryTuiModel;
+        expect(model.logScrollOffset, 4);
+        final (pgDown, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.pageDown)),
+        );
+        model = pgDown as FoundryTuiModel;
+        expect(model.logScrollOffset, 0);
+        // Clamps at zero.
+        final (clamped, _) = model.update(charKey(']'));
+        model = clamped as FoundryTuiModel;
+        expect(model.logScrollOffset, 0);
+      });
+
+      test('q in the detail view opens quit confirmation, not a close', () {
+        var quitCalls = 0;
+        final run = makeRun(runId: 'run-quit', issueNumber: 1);
+        var model = buildModel(history: [run], onQuit: () => quitCalls++);
+        final (opened, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.enter)),
+        );
+        model = opened as FoundryTuiModel;
+        expect(model.runDetailRunId, 'run-quit');
+        final (confirming, cmd) = model.update(charKey('q'));
+        model = confirming as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(model.runDetailRunId, 'run-quit');
+        expect(cmd, isNull);
+        expect(quitCalls, 0);
+        expect(plain(model), contains('Quit Foundry?'));
+        // Cancelling the dialog keeps the detail view open.
+        final (cancelled, _) = model.update(charKey('n'));
+        model = cancelled as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(model.runDetailRunId, 'run-quit');
+        expect(plain(model), contains('RUN RUNNING'));
+      });
+
+      test('Ctrl+C in the detail view opens quit confirmation, not a close',
+          () {
+        final run = makeRun(runId: 'run-ctrlc', issueNumber: 1);
+        var model = buildModel(history: [run])
+            .copyWith(runDetailRunId: 'run-ctrlc');
+        final (confirming, cmd) = model.update(
+          KeyPressMsg(
+            TeaKey(code: KeyCode.rune, text: 'c', modifiers: {KeyMod.ctrl}),
+          ),
+        );
+        model = confirming as FoundryTuiModel;
+        expect(model.showQuitConfirm, isTrue);
+        expect(model.runDetailRunId, 'run-ctrlc');
+        expect(cmd, isNull);
+        expect(plain(model), contains('Quit Foundry?'));
+        // Esc dismisses the dialog and keeps the detail view open.
+        final (dismissed, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.escape)),
+        );
+        model = dismissed as FoundryTuiModel;
+        expect(model.showQuitConfirm, isFalse);
+        expect(model.runDetailRunId, 'run-ctrlc');
+      });
+
+      test('other keys are ignored while the detail view is open', () {
+        final run = makeRun(runId: 'run-ignore', issueNumber: 1);
+        var model = buildModel(history: [run])
+            .copyWith(runDetailRunId: 'run-ignore');
+        for (final key in [
+          charKey('j'),
+          charKey('r'),
+          charKey('a'),
+          charKey('w'),
+          charKey('?'),
+          KeyPressMsg(TeaKey(code: KeyCode.enter)),
+        ]) {
+          final (after, cmd) = model.update(key);
+          model = after as FoundryTuiModel;
+          expect(model.runDetailRunId, 'run-ignore');
+          expect(model.selectedIndex, 0);
+          expect(model.isBusy, isFalse);
+          expect(cmd, isNull);
+        }
+      });
+
+      test('no pane-only content at small or large heights when closed', () {
+        final run = makeRun(
+          runId: 'run-no-pane',
+          issueNumber: 1,
+          logs: ['pane-only log line'],
+        );
+        for (final height in [12, 16, 32, 44]) {
+          final model = buildModel(history: [run])
+              .copyWith(height: height, showChat: true, width: 110);
+          final content = plain(model);
+          expect(content, isNot(contains('RUN running')), reason: 'h=$height');
+          expect(content, isNot(contains('pane-only log line')), reason: 'h=$height');
+          expect(content, isNot(contains('Recent Logs')), reason: 'h=$height');
+        }
+      });
+
+      test('closed-runs rows render status inline and Enter opens detail', () {
+        final run = makeRun(
+          runId: 'run-closed',
+          issueNumber: 99,
+          outcome: RunOutcome.failed,
+          reason: 'closed issue failure',
+        );
+        var model = buildModel(history: [run], showClosedRuns: true);
+        final content = plain(model);
+        expect(content, contains('✗ failed'));
+        expect(content, contains('closed issue failure'));
+        expect(content, isNot(contains('RUN failed')));
+        final (opened, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.enter)),
+        );
+        model = opened as FoundryTuiModel;
+        expect(model.runDetailRunId, 'run-closed');
+        expect(plain(model), contains('RUN FAILED'));
+      });
+    });
+
+    test('Ctrl+C in chat, form, and settings opens quit confirmation', () {
+      KeyPressMsg ctrlC() => KeyPressMsg(
+            TeaKey(code: KeyCode.rune, text: 'c', modifiers: {KeyMod.ctrl}),
+          );
+
+      var chatModel = buildModel().copyWith(chatFocused: true, showChat: true);
+      final (chatConfirming, _) = chatModel.update(ctrlC());
+      expect((chatConfirming as FoundryTuiModel).showQuitConfirm, isTrue);
+
+      var formModel = buildModel().copyWith(issueFormMode: IssueFormMode.createTitle);
+      final (formConfirming, _) = formModel.update(ctrlC());
+      expect((formConfirming as FoundryTuiModel).showQuitConfirm, isTrue);
+
+      var settingsModel = buildModel().copyWith(showSettings: true);
+      final (settingsConfirming, _) = settingsModel.update(ctrlC());
+      expect((settingsConfirming as FoundryTuiModel).showQuitConfirm, isTrue);
+    });
+
+    test('help pane documents Enter/Esc/[ ] detail-view behavior', () {
+      var model = buildModel();
+      model = model.update(charKey('?')).$1 as FoundryTuiModel;
+      final content = model.view().content;
+      expect(content, contains('Open run details'));
+      expect(content, contains('Close run details'));
+      expect(content, contains('Scroll run logs in the detail view'));
+      expect(content, isNot(contains('embedded Run pane')));
     });
   });
 }
