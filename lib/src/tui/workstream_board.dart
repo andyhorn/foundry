@@ -16,13 +16,9 @@ abstract final class WorkstreamBoard {
     });
   }
 
-  /// Active runs, plus approved runs whose PR is still open, deduplicated by
-  /// `issueNumber` (keeping only the latest run per issue, with [activeRun]
-  /// winning ties or pending placeholders).
-  static List<FactoryRun> project({
+  static Map<int, FactoryRun> _latestByIssue({
     required List<FactoryRun> historyRuns,
     FactoryRun? activeRun,
-    Map<int, String> prStates = const {},
   }) {
     final latestByIssue = <int, FactoryRun>{};
     for (final run in historyRuns) {
@@ -40,6 +36,21 @@ abstract final class WorkstreamBoard {
         latestByIssue[activeRun.issueNumber] = activeRun;
       }
     }
+    return latestByIssue;
+  }
+
+  /// Active runs, plus approved runs whose PR is still open, deduplicated by
+  /// `issueNumber` (keeping only the latest run per issue, with [activeRun]
+  /// winning ties or pending placeholders).
+  static List<FactoryRun> project({
+    required List<FactoryRun> historyRuns,
+    FactoryRun? activeRun,
+    Map<int, String> prStates = const {},
+  }) {
+    final latestByIssue = _latestByIssue(
+      historyRuns: historyRuns,
+      activeRun: activeRun,
+    );
     return latestByIssue.values
         .where(
           (run) =>
@@ -56,6 +67,19 @@ abstract final class WorkstreamBoard {
         return b.startedAt.compareTo(a.startedAt);
       });
   }
+
+  /// Returns the latest run for [issueNumber] across all outcomes (including
+  /// [RunOutcome.approved] runs with no open PR), or `null` if the issue has
+  /// no run. [activeRun] wins ties or pending placeholders.
+  static FactoryRun? latestRunForIssue(
+    int issueNumber, {
+    required List<FactoryRun> historyRuns,
+    FactoryRun? activeRun,
+  }) =>
+      _latestByIssue(
+        historyRuns: historyRuns,
+        activeRun: activeRun,
+      )[issueNumber];
 
   /// Returns the latest visible run for [issueNumber], or `null` if the
   /// issue has no active/open-PR run.

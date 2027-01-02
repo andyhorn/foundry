@@ -3331,15 +3331,15 @@ void main() {
             ),
         ];
         final runs = [
-          makeRun('r1', issueNumber: 1, outcome: RunOutcome.running, currentNode: GraphNode.plan),
-          makeRun('r2', issueNumber: 2, outcome: RunOutcome.running),
-          makeRun('r3', issueNumber: 3, outcome: RunOutcome.queued),
-          makeRun('r4', issueNumber: 4, outcome: RunOutcome.awaitingInput),
-          makeRun('r5', issueNumber: 5, outcome: RunOutcome.awaitingApproval),
-          makeRun('r6', issueNumber: 6, outcome: RunOutcome.changesRequested),
-          makeRun('r7', issueNumber: 7, outcome: RunOutcome.held),
-          makeRun('r8', issueNumber: 8, outcome: RunOutcome.failed),
-          makeRun('r9', issueNumber: 9, outcome: RunOutcome.approved),
+          makeRun(runId: 'r1', issueNumber: 1, outcome: RunOutcome.running, currentNode: GraphNode.plan),
+          makeRun(runId: 'r2', issueNumber: 2, outcome: RunOutcome.running),
+          makeRun(runId: 'r3', issueNumber: 3, outcome: RunOutcome.queued),
+          makeRun(runId: 'r4', issueNumber: 4, outcome: RunOutcome.awaitingInput),
+          makeRun(runId: 'r5', issueNumber: 5, outcome: RunOutcome.awaitingApproval),
+          makeRun(runId: 'r6', issueNumber: 6, outcome: RunOutcome.changesRequested),
+          makeRun(runId: 'r7', issueNumber: 7, outcome: RunOutcome.held),
+          makeRun(runId: 'r8', issueNumber: 8, outcome: RunOutcome.failed),
+          makeRun(runId: 'r9', issueNumber: 9, outcome: RunOutcome.approved),
         ];
         final model = buildModel(issues: issueList, history: runs)
             .copyWith(height: 36, spinnerTick: 1);
@@ -3384,8 +3384,11 @@ void main() {
         );
         final model = buildModel(
           history: [closedRunning, closedApproved],
+        ).copyWith(
+          showClosedRuns: true,
           prStates: const {88: 'OPEN'},
-        ).copyWith(showClosedRuns: true, spinnerTick: 2);
+          spinnerTick: 2,
+        );
         final content = plain(model);
         expect(content, contains('${spinnerFrame(2)} running · Verify #50'));
         expect(content, contains('✓ approved #51'));

@@ -268,6 +268,43 @@ void main() {
         isEmpty,
       );
     });
+
+    test('latestRunForIssue includes approved runs and lets activeRun win ties', () {
+      final oldFailed = makeRun('old-1', 1, RunOutcome.failed, DateTime(2026, 1, 1));
+      final approvedNoPr = makeRun('done-1', 1, RunOutcome.approved, DateTime(2026, 1, 2));
+      final activeSameTime = makeRun('live-1', 1, RunOutcome.running, DateTime(2026, 1, 2));
+      final pending = makeRun('pending', 2, RunOutcome.queued, DateTime(2026, 1, 1));
+      final newerHistory = makeRun('old-2', 2, RunOutcome.failed, DateTime(2026, 1, 5));
+
+      expect(
+        WorkstreamBoard.latestRunForIssue(1, historyRuns: [oldFailed, approvedNoPr])?.runId,
+        'done-1',
+      );
+      expect(
+        WorkstreamBoard.forIssue(1, historyRuns: [oldFailed, approvedNoPr]),
+        isNull,
+      );
+      expect(
+        WorkstreamBoard.latestRunForIssue(
+          1,
+          historyRuns: [oldFailed, approvedNoPr],
+          activeRun: activeSameTime,
+        )?.runId,
+        'live-1',
+      );
+      expect(
+        WorkstreamBoard.latestRunForIssue(
+          2,
+          historyRuns: [newerHistory],
+          activeRun: pending,
+        )?.runId,
+        'pending',
+      );
+      expect(
+        WorkstreamBoard.latestRunForIssue(99, historyRuns: [oldFailed, approvedNoPr]),
+        isNull,
+      );
+    });
   });
 
   group('SettingsLayout', () {

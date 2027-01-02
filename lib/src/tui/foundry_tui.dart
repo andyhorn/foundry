@@ -719,6 +719,15 @@ final class FoundryTuiModel extends Model {
         prStates: prStates,
       );
 
+  /// Returns the latest run for [issueNumber] across all outcomes (including
+  /// [RunOutcome.approved] with no open PR), or `null` if the issue has no run.
+  FactoryRun? latestRunForIssue(int issueNumber) =>
+      WorkstreamBoard.latestRunForIssue(
+        issueNumber,
+        historyRuns: historyRuns,
+        activeRun: activeRun,
+      );
+
   /// Non-approved runs for closed/unlisted issues (not present in [issues]).
   List<FactoryRun> get closedRuns {
     final openNumbers = issues.map((i) => i.number).toSet();
@@ -3934,7 +3943,7 @@ final class FoundryTuiModel extends Model {
       final issue = node.issue;
       final isSelected = i == clampedIdx;
       final cursor = isSelected ? '▸ ' : '  ';
-      final run = runForIssue(issue.number);
+      final run = latestRunForIssue(issue.number);
       final unread = unreadByIssue[issue.number] ?? 0;
       final unreadTag = unread > 0 ? ' [💬$unread]' : '';
       final triage = triageResults[issue.number];
@@ -3981,19 +3990,18 @@ final class FoundryTuiModel extends Model {
         RunOutcome.queued => '⧗',
         RunOutcome.awaitingInput => '?',
         RunOutcome.awaitingApproval => '⏸',
-        RunOutcome.changesRequested ||
-        RunOutcome.held ||
-        RunOutcome.failed =>
-          '✗',
+        RunOutcome.changesRequested => '↩',
+        RunOutcome.held => '⏸',
+        RunOutcome.failed => '✗',
         RunOutcome.approved => '✓',
       };
 
   static String _runOutcomeTag(RunOutcome outcome) => switch (outcome) {
         RunOutcome.running => 'running',
         RunOutcome.queued => 'queued',
-        RunOutcome.awaitingInput => 'input',
-        RunOutcome.awaitingApproval => 'awaiting',
-        RunOutcome.changesRequested => 'changes',
+        RunOutcome.awaitingInput => 'awaiting input',
+        RunOutcome.awaitingApproval => 'awaiting approval',
+        RunOutcome.changesRequested => 'changes requested',
         RunOutcome.held => 'held',
         RunOutcome.failed => 'failed',
         RunOutcome.approved => 'approved',
@@ -4011,10 +4019,17 @@ final class FoundryTuiModel extends Model {
         RunOutcome.approved => _Palette.ok,
       };
 
-  /// Status pill for a run row: spinner frame for running, labeled icon
-  /// otherwise (e.g. `✗ failed`, `⏸ awaiting`, `? input`).
-  String _runStatusPill(FactoryRun run) =>
-      '${_runStatusIcon(run.outcome)} ${_runOutcomeTag(run.outcome)}';
+  /// Status pill for a run row using the shared icon + label mapping
+  /// (e.g. `⠋ running · Build`, `✗ failed`, `⏸ awaiting approval`, `? awaiting input`).
+  String _runStatusPill(FactoryRun run) {
+    final icon = _runStatusIcon(run.outcome);
+    final label = _runOutcomeTag(run.outcome);
+    if (run.outcome == RunOutcome.running) {
+      final nodeLabel = _runCurrentNodeLabel(run);
+      if (nodeLabel != null) return '$icon $label · $nodeLabel';
+    }
+    return '$icon $label';
+  }
 
   /// Short current-node label for [run], or `null` when no node is active.
   String? _runCurrentNodeLabel(FactoryRun run) =>
@@ -4038,14 +4053,11 @@ final class FoundryTuiModel extends Model {
           : null;
 
   /// Contextual token shown on a run row when relevant: [FactoryRun.reason]
-  /// for failed/held, a pending-question marker for awaitingInput, and PR
-  /// number(s) for awaitingApproval.
+  /// for failed/held, and PR number(s) for awaitingApproval/approved.
   String? _runContextualToken(FactoryRun run) => switch (run.outcome) {
         RunOutcome.failed || RunOutcome.held =>
           (run.reason != null && run.reason!.isNotEmpty) ? run.reason : null,
-        RunOutcome.awaitingInput =>
-          run.pendingQuestion != null ? '? awaiting input' : null,
-        RunOutcome.awaitingApproval => run.prs.isEmpty
+        RunOutcome.awaitingApproval || RunOutcome.approved => run.prs.isEmpty
             ? null
             : run.prs.length == 1
                 ? 'PR #${run.prs.first.number}'
@@ -4072,7 +4084,7 @@ final class FoundryTuiModel extends Model {
     final kept = <String?>[
       _runContextualToken(run),
       _runCountersLabel(run),
-      _runCurrentNodeLabel(run),
+      if (run.outcome != RunOutcome.running) _runCurrentNodeLabel(run),
       _runElapsedLabel(run),
     ].whereType<String>().toList();
     String assemble(String id) {
