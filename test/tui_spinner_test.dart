@@ -341,7 +341,8 @@ void main() {
 
   group('cross-pane consistency', () {
     test('all visible spinners show the same frame and advance together', () {
-      final model = buildModel(activeRun: runningRun()).copyWith(
+      final run = runningRun();
+      final model = buildModel(activeRun: run).copyWith(
         width: 140,
         height: 40,
         showChat: true,
@@ -360,15 +361,17 @@ void main() {
       expect(frameOnLine(lines, 'Summarizing…'), '⠏');
       // Issues-list running icon for the active run.
       expect(frameOnLine(lines, '#1 First issue'), '⠏');
-      // Run-pane node spinner (NodeStatus.running).
-      expect(frameOnLine(lines, 'Plan'), '⠏');
 
       // Exactly one occurrence per spinner site, no other frames present.
       final content = lines.join('\n');
-      expect('⠏'.allMatches(content).length, 5);
+      expect('⠏'.allMatches(content).length, 4);
       for (final frame in const ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇']) {
         expect(content, isNot(contains(frame)), reason: 'frame $frame');
       }
+
+      // Run-detail node spinner (NodeStatus.running) uses the same frame.
+      final detailLines = plainLines(model.copyWith(runDetailRunId: run.runId));
+      expect(frameOnLine(detailLines, 'Plan'), '⠏');
 
       // Advancing by one tick wraps every site to the first frame.
       final (next, _) = model.update(model.spinnerTickMsg());
@@ -379,14 +382,18 @@ void main() {
       expect(frameOnLine(advancedLines, 'thinking...'), '⠋');
       expect(frameOnLine(advancedLines, 'Summarizing…'), '⠋');
       expect(frameOnLine(advancedLines, '#1 First issue'), '⠋');
-      expect(frameOnLine(advancedLines, 'Plan'), '⠋');
       final advancedContent = advancedLines.join('\n');
-      expect('⠋'.allMatches(advancedContent).length, 5);
+      expect('⠋'.allMatches(advancedContent).length, 4);
       expect(advancedContent, isNot(contains('⠏')));
+
+      final advancedDetailLines =
+          plainLines(advanced.copyWith(runDetailRunId: run.runId));
+      expect(frameOnLine(advancedDetailLines, 'Plan'), '⠋');
     });
 
     test('a generic 0 to 1 advance moves every site by exactly one frame', () {
-      final model = buildModel(activeRun: runningRun()).copyWith(
+      final run = runningRun();
+      final model = buildModel(activeRun: run).copyWith(
         width: 140,
         height: 40,
         showChat: true,
@@ -400,15 +407,25 @@ void main() {
       expect(frameOnLine(before, 'thinking...'), '⠋');
       expect(frameOnLine(before, 'Summarizing…'), '⠋');
       expect(frameOnLine(before, '#1 First issue'), '⠋');
-      expect(frameOnLine(before, 'Plan'), '⠋');
+      expect(
+        frameOnLine(plainLines(model.copyWith(runDetailRunId: run.runId)), 'Plan'),
+        '⠋',
+      );
 
       final (next, _) = model.update(model.spinnerTickMsg());
-      final after = plainLines(next as FoundryTuiModel);
+      final afterModel = next as FoundryTuiModel;
+      final after = plainLines(afterModel);
       expect(frameOnLine(after, 'working'), '⠙');
       expect(frameOnLine(after, 'thinking...'), '⠙');
       expect(frameOnLine(after, 'Summarizing…'), '⠙');
       expect(frameOnLine(after, '#1 First issue'), '⠙');
-      expect(frameOnLine(after, 'Plan'), '⠙');
+      expect(
+        frameOnLine(
+          plainLines(afterModel.copyWith(runDetailRunId: run.runId)),
+          'Plan',
+        ),
+        '⠙',
+      );
     });
 
     test('settings modelsLoading spinner matches spinnerFrameForTick', () {
