@@ -4393,6 +4393,171 @@ void main() {
         expect(quitCalls, 1);
       });
     });
+    group('open PR hotkey (o)', () {
+      FactoryRun makeRun({
+        required RunOutcome outcome,
+        List<PrRecord> prs = const [],
+      }) =>
+          FactoryRun(
+            runId: 'run-open-pr-1',
+            repo: 'example/foundry-demo',
+            issueNumber: 1,
+            issueTitle: 'First issue',
+            branch: 'feat/open-pr',
+            baseBranch: 'main',
+            worktreePath: '/tmp/wt-open-pr',
+            startedAt: DateTime(2027, 1, 1),
+            outcome: outcome,
+            prs: prs,
+          );
+
+      test('opens PR URL from list view for awaitingApproval run', () async {
+        final opened = <String>[];
+        final run = makeRun(
+          outcome: RunOutcome.awaitingApproval,
+          prs: const [
+            PrRecord(
+              number: 42,
+              title: 'Fix bug',
+              url: 'https://github.com/example/repo/pull/42',
+              headBranch: 'fix/bug',
+              baseBranch: 'main',
+            ),
+          ],
+        );
+        final model = buildModel(history: [run]).copyWith(
+          urlOpener: (url) async => opened.add(url),
+        );
+
+        final (next, cmd) = model.update(charKey('o'));
+        final updated = next as FoundryTuiModel;
+        expect(updated.statusLine, 'Opening PR #42 in browser...');
+        expect(cmd, isNotNull);
+
+        final msg = await cmd!();
+        expect(msg, isNotNull);
+        expect(opened, ['https://github.com/example/repo/pull/42']);
+
+        final (done, _) = updated.update(msg!);
+        expect(
+          (done as FoundryTuiModel).statusLine,
+          'Opened PR #42 in browser.',
+        );
+      });
+
+      test('opens first PR URL from run detail view for approved run',
+          () async {
+        final opened = <String>[];
+        final run = makeRun(
+          outcome: RunOutcome.approved,
+          prs: const [
+            PrRecord(
+              number: 7,
+              title: 'Part 1',
+              url: 'https://github.com/example/repo/pull/7',
+              headBranch: 'feat/part-1',
+              baseBranch: 'main',
+            ),
+            PrRecord(
+              number: 8,
+              title: 'Part 2',
+              url: 'https://github.com/example/repo/pull/8',
+              headBranch: 'feat/part-2',
+              baseBranch: 'feat/part-1',
+            ),
+          ],
+        );
+        final model = buildModel(history: [run]).copyWith(
+          runDetailRunId: run.runId,
+          urlOpener: (url) async => opened.add(url),
+        );
+
+        expect(model.view().content, contains('o open PR'));
+
+        final (next, cmd) = model.update(charKey('o'));
+        final updated = next as FoundryTuiModel;
+        expect(updated.statusLine, 'Opening PR #7 (1 of 2) in browser...');
+        expect(cmd, isNotNull);
+
+        final msg = await cmd!();
+        expect(opened, ['https://github.com/example/repo/pull/7']);
+        final (done, _) = updated.update(msg!);
+        expect(
+          (done as FoundryTuiModel).statusLine,
+          'Opened PR #7 (1 of 2) in browser.',
+        );
+      });
+
+      test('no-ops with status message when run has no PRs', () {
+        final run = makeRun(outcome: RunOutcome.awaitingApproval);
+        final model = buildModel(history: [run]).copyWith(
+          urlOpener: (_) async => fail('Should not be called'),
+        );
+
+        final (next, cmd) = model.update(charKey('o'));
+        expect(cmd, isNull);
+        expect(
+          (next as FoundryTuiModel).statusLine,
+          'No PR link available for #1.',
+        );
+      });
+
+      test('no-ops with status message when run outcome is not eligible', () {
+        final run = makeRun(
+          outcome: RunOutcome.failed,
+          prs: const [
+            PrRecord(
+              number: 9,
+              title: 'WIP',
+              url: 'https://github.com/example/repo/pull/9',
+              headBranch: 'wip',
+              baseBranch: 'main',
+            ),
+          ],
+        );
+        final model = buildModel(history: [run]).copyWith(
+          urlOpener: (_) async => fail('Should not be called'),
+        );
+
+        final (next, cmd) = model.update(charKey('o'));
+        expect(cmd, isNull);
+        expect(
+          (next as FoundryTuiModel).statusLine,
+          'Run run-open-pr-1 is not awaiting approval or completed.',
+        );
+      });
+
+      test('surfaces opener failure on status line', () async {
+        final run = makeRun(
+          outcome: RunOutcome.awaitingApproval,
+          prs: const [
+            PrRecord(
+              number: 12,
+              title: 'Broken open',
+              url: 'https://github.com/example/repo/pull/12',
+              headBranch: 'fix/open',
+              baseBranch: 'main',
+            ),
+          ],
+        );
+        final model = buildModel(history: [run]).copyWith(
+          urlOpener: (_) async => throw Exception('boom'),
+        );
+
+        final (next, cmd) = model.update(charKey('o'));
+        final msg = await cmd!();
+        final (done, _) = (next as FoundryTuiModel).update(msg!);
+        expect(
+          (done as FoundryTuiModel).statusLine,
+          contains('Failed to open PR #12'),
+        );
+      });
+
+      test('help pane documents o hotkey', () {
+        final model = buildModel().copyWith(showHelp: true);
+        expect(model.view().content, contains('Open PR link in browser'));
+      });
+    });
   });
 }
 

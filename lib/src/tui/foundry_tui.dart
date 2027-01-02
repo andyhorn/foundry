@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dart_tui/dart_tui.dart';
 import 'package:meta/meta.dart';
@@ -347,6 +348,7 @@ final class FoundryTuiModel extends Model {
     this.watchRuns = false,
     this.watchCancel,
     this.onQuit,
+    this.urlOpener,
     this.resolvedRepo = '',
     this.eventQueue,
     this.runEventQueues = const {},
@@ -426,6 +428,7 @@ final class FoundryTuiModel extends Model {
   final bool watchRuns;
   final Future<void>? watchCancel;
   final void Function()? onQuit;
+  final Future<void> Function(String url)? urlOpener;
   final String resolvedRepo;
   final List<RunEvent>? eventQueue;
   final Map<String, List<RunEvent>> runEventQueues;
@@ -498,6 +501,7 @@ final class FoundryTuiModel extends Model {
     bool? watchRuns,
     Future<void>? watchCancel,
     void Function()? onQuit,
+    Future<void> Function(String url)? urlOpener,
     String? resolvedRepo,
     List<RunEvent>? eventQueue,
     Map<String, List<RunEvent>>? runEventQueues,
@@ -573,6 +577,7 @@ final class FoundryTuiModel extends Model {
         watchRuns: watchRuns ?? this.watchRuns,
         watchCancel: watchCancel ?? this.watchCancel,
         onQuit: onQuit ?? this.onQuit,
+        urlOpener: urlOpener ?? this.urlOpener,
         resolvedRepo: resolvedRepo ?? this.resolvedRepo,
         eventQueue: eventQueue ?? this.eventQueue,
         runEventQueues: runEventQueues ?? this.runEventQueues,
@@ -1422,9 +1427,10 @@ final class FoundryTuiModel extends Model {
   ///
   /// `Esc` closes only the detail view, preserving selection, scroll
   /// offsets, chat history/draft, and all other state. `[`/`]` and
-  /// `PgUp`/`PgDn` scroll the log tail only. `q`/`Ctrl+C` delegate to the
-  /// quit-confirmation flow without clearing the detail flag. Every other
-  /// key is ignored.
+  /// `PgUp`/`PgDn` scroll the log tail only. `o` opens the PR link in the
+  /// browser for awaiting-approval or approved runs. `q`/`Ctrl+C` delegate
+  /// to the quit-confirmation flow without clearing the detail flag. Every
+  /// other key is ignored.
   (Model, Cmd?) _handleRunDetailKey(String key) {
     switch (key) {
       case 'esc':
@@ -1439,10 +1445,85 @@ final class FoundryTuiModel extends Model {
           copyWith(logScrollOffset: (logScrollOffset - 4).clamp(0, 500)),
           null,
         );
+      case 'o':
+        return _openPrForRun(detailRun);
       case 'q' || 'ctrl+c':
         return (copyWith(showQuitConfirm: true), null);
       default:
         return (this, null);
+    }
+  }
+
+  static bool _canOpenPr(FactoryRun? run) =>
+      run != null &&
+      (run.outcome == RunOutcome.awaitingApproval ||
+          run.outcome == RunOutcome.approved) &&
+      run.prs.any((pr) => pr.url.trim().isNotEmpty);
+
+  /// Opens the primary PR URL for [run] in the system browser when [run] is
+  /// awaiting approval or approved (completed).
+  (Model, Cmd?) _openPrForRun(FactoryRun? run) {
+    if (run == null) {
+      return (copyWith(statusLine: 'No run selected.'), null);
+    }
+    if (run.outcome != RunOutcome.awaitingApproval &&
+        run.outcome != RunOutcome.approved) {
+      return (
+        copyWith(
+          statusLine:
+              'Run ${run.runId} is not awaiting approval or completed.',
+        ),
+        null,
+      );
+    }
+    final prs = run.prs.where((pr) => pr.url.trim().isNotEmpty).toList();
+    if (prs.isEmpty) {
+      return (
+        copyWith(
+          statusLine: 'No PR link available for #${run.issueNumber}.',
+        ),
+        null,
+      );
+    }
+    final pr = prs.first;
+    final multiSuffix = prs.length > 1 ? ' (1 of ${prs.length})' : '';
+    final opener = urlOpener ?? _defaultOpenUrl;
+    return (
+      copyWith(
+        statusLine: 'Opening PR #${pr.number}$multiSuffix in browser...',
+      ),
+      () async {
+        try {
+          await opener(pr.url);
+          return _IssueActionDoneMsg(
+            'Opened PR #${pr.number}$multiSuffix in browser.',
+          );
+        } catch (e) {
+          return _ErrorMsg('Failed to open PR #${pr.number}: $e');
+        }
+      },
+    );
+  }
+
+  static Future<void> _defaultOpenUrl(String url) async {
+    final ProcessResult result;
+    if (Platform.isMacOS) {
+      result = await Process.run('open', [url]);
+    } else if (Platform.isWindows) {
+      result = await Process.run('cmd', ['/c', 'start', '', url]);
+    } else {
+      result = await Process.run('xdg-open', [url]);
+    }
+    if (result.exitCode != 0) {
+      final stderr = result.stderr.toString().trim();
+      throw ProcessException(
+        Platform.isMacOS
+            ? 'open'
+            : (Platform.isWindows ? 'cmd' : 'xdg-open'),
+        [url],
+        stderr.isNotEmpty ? stderr : 'Exit code ${result.exitCode}',
+        result.exitCode,
+      );
     }
   }
 
@@ -2280,6 +2361,9 @@ final class FoundryTuiModel extends Model {
           return (this, null);
         }
         return _startRetryForRun(run, resume: false);
+
+      case 'o':
+        return _openPrForRun(focusedRun);
 
       case 'a':
         final run = focusedRun;
@@ -3698,7 +3782,7 @@ final class FoundryTuiModel extends Model {
     final hintsText = showQuitConfirm
         ? 'y / Enter confirm · n / Esc / q cancel'
         : detailRun != null
-            ? '[ / ] PgUp/PgDn scroll logs · Esc back to list · q quit'
+            ? '${_canOpenPr(detailRun) ? 'o open PR · ' : ''}[ / ] PgUp/PgDn scroll logs · Esc back to list · q quit'
             : pendingPrunePlan != null || pendingDeleteRun != null
                 ? 'y confirm · any key cancel'
                 : issueFormMode != IssueFormMode.none
@@ -4514,9 +4598,10 @@ final class FoundryTuiModel extends Model {
         _Palette.muted,
       ),
     );
+    final canOpenPr = _canOpenPr(run);
     addLine(
       _styledPad(
-        '── Pull Requests (${run.prs.length}) ──',
+        '── Pull Requests (${run.prs.length})${canOpenPr ? '  [o: open in browser]' : ''} ──',
         w,
         _Palette.sectionTitle,
       ),
@@ -4757,6 +4842,7 @@ final class FoundryTuiModel extends Model {
       _pad('  f             Restart active run for selected issue', w),
       _pad('  x             Stop active run (or reject awaiting)', w),
       _pad('  a / m         Approve / Merge (awaitingApproval)', w),
+      _pad('  o             Open PR link in browser (awaitingApproval/approved)', w),
       _pad('  w             Toggle closed/unlisted runs list', w),
       _pad('  K (Shift+K)   Move selected queued run up in the queue', w),
       _pad('  P (Shift+P)   Prune stale runs & worktrees (y/N)', w),
