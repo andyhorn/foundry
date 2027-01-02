@@ -1399,6 +1399,24 @@ final class FoundryTuiModel extends Model {
     );
   }
 
+  /// Normalizes a [TeaKey] into the `(key, text)` pair passed to
+  /// [LineEditor.applyKey] by every text-input field.
+  ///
+  /// `dart_tui` already renders `KeyMod.ctrl`/`superKey`/`meta` backspace
+  /// presses as `ctrl+backspace`/`super+backspace`/`meta+backspace` via
+  /// [TeaKey.keystroke], and ctrl-modified rune keys as `ctrl+w`/`ctrl+u`,
+  /// so those pass through unchanged. This helper additionally canonicalizes
+  /// any `command+` alias (some terminals report the Command key that way)
+  /// to `super+`, and falls back to the raw keystroke otherwise, so all
+  /// editing branches share one derivation instead of ad-hoc handling.
+  static (String, String) _editingKey(TeaKey event) {
+    final key = event.keystroke();
+    if (key.startsWith('command+')) {
+      return ('super+${key.substring('command+'.length)}', event.text);
+    }
+    return (key, event.text);
+  }
+
   (Model, Cmd?) _handleIssueFormKey(KeyPressMsg msg) {
     final key = msg.key;
     if (key == 'ctrl+c') return (copyWith(showQuitConfirm: true), null);
@@ -1492,10 +1510,11 @@ final class FoundryTuiModel extends Model {
       }
     }
 
+    final (editKey, editText) = _editingKey(msg.keyEvent);
     final edited = LineEditor.applyKey(
       formBuffer,
-      key: key,
-      text: msg.keyEvent.text,
+      key: editKey,
+      text: editText,
     );
     if (edited != null) {
       return (copyWith(formBuffer: edited), null);
@@ -1737,10 +1756,11 @@ final class FoundryTuiModel extends Model {
         ),
       );
     }
+    final (editKey, editText) = _editingKey(msg.keyEvent);
     final edited = LineEditor.applyKey(
       chatInput,
-      key: key,
-      text: msg.keyEvent.text,
+      key: editKey,
+      text: editText,
     );
     if (edited != null) {
       return (copyWith(chatInput: edited), null);
@@ -2894,10 +2914,11 @@ final class FoundryTuiModel extends Model {
             return (this, null);
         }
       }
+      final (editKey, editText) = _editingKey(msg.keyEvent);
       final edited = LineEditor.applyKey(
         settingsBuffer,
-        key: key,
-        text: msg.keyEvent.text,
+        key: editKey,
+        text: editText,
       );
       if (edited != null) {
         return (copyWith(settingsBuffer: edited), null);
