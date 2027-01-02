@@ -21,7 +21,7 @@ lm_studio:
 
 # Commands executed during the verify gate inside each worktree
 verify:
-  - echo "Configure verify commands in foundry.yaml"
+  - ./tool/verify.sh
 
 # Paths the builder is not allowed to modify
 guarded_paths:
