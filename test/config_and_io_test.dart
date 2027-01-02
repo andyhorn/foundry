@@ -75,6 +75,25 @@ void main() {
       );
     });
 
+    test('foundry.yaml.example loads with a real verify command', () {
+      final loaded = FoundryConfig.load(
+        Directory.current.path,
+        configPath: 'foundry.yaml.example',
+      );
+
+      expect(loaded.verify, isNotEmpty);
+      expect(loaded.verify, contains('./tool/verify.sh'));
+      expect(
+        loaded.verify,
+        isNot(contains('echo "Configure verify commands in foundry.yaml"')),
+      );
+      expect(
+        loaded.verify,
+        isNot(contains('echo "Add your verify commands here"')),
+      );
+      expect(loaded.validateVerify(), isNull);
+    });
+
     test('loads inline and file-based prompts relative to config dir', () {
       final tempDir = Directory.systemTemp.createTempSync('foundry-prompts-');
       addTearDown(() => tempDir.deleteSync(recursive: true));

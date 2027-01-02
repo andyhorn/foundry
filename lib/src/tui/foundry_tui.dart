@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dart_tui/dart_tui.dart';
+import 'package:meta/meta.dart';
 
 import '../config/foundry_config.dart';
 import '../engine/agent_graph.dart';
@@ -218,6 +219,31 @@ final class _Palette {
 }
 
 const _spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// The single definition site for the spinner frame interval.
+///
+/// Every spinner in the TUI advances at this rate and no other rate: all
+/// render sites derive their frame exclusively from [FoundryTuiModel.spinnerTick]
+/// via [spinnerFrameForTick], and the tick is driven by exactly one periodic
+/// chain — `every(spinnerFrameInterval, ...)` scheduled once from
+/// [FoundryTuiModel.init] and re-armed exactly once, unconditionally, by the
+/// `_RunTickMsg` handler (dart_tui's `every` is one-shot: it sends a single
+/// message, so the handler must return it again for the chain to continue).
+/// No other `update()` branch schedules a spinner tick, so repeated
+/// `update()` calls cannot stack duplicate tick chains. There is no
+/// intentional rate difference between spinner sites.
+///
+/// The value preserves the 80 ms interval of the tick source that previously
+/// incremented `spinnerTick` (the `_RunTickMsg` chain), so the spinner speed
+/// is unchanged from before this unification.
+const Duration spinnerFrameInterval = Duration(milliseconds: 80);
+
+/// The spinner frame for [tick], wrapping after the 10-frame cycle.
+///
+/// This is the only place `_spinnerFrames` is indexed; every render site
+/// must go through this helper (or [FoundryTuiModel.spinnerFrame]) so all
+/// spinners show the same frame for the same tick.
+String spinnerFrameForTick(int tick) => _spinnerFrames[tick % _spinnerFrames.length];
 
 /// Elm-style model powering Foundry's single-view terminal UI.
 ///
@@ -490,6 +516,57 @@ final class FoundryTuiModel extends Model {
         runEventQueues: runEventQueues ?? this.runEventQueues,
       );
 
+  /// The current spinner frame, derived exclusively from [spinnerTick].
+  ///
+  /// Every spinner render site must use this (or [spinnerFrameForTick]) so
+  /// all spinners advance in lockstep; never index `_spinnerFrames` directly
+  /// or derive a frame from a local counter or the wall clock.
+  String get spinnerFrame => spinnerFrameForTick(spinnerTick);
+
+  /// Builds the sole spinner tick message, for tests.
+  @visibleForTesting
+  Msg spinnerTickMsg() => const _RunTickMsg();
+
+  /// Builds a models-loaded message, for tests.
+  @visibleForTesting
+  Msg modelsLoadedMsg(List<String> models) => _ModelsLoadedMsg(models);
+
+  /// Builds a models-error message, for tests.
+  @visibleForTesting
+  Msg modelsErrorMsg(String message) => _ModelsErrorMsg(message);
+
+  /// Builds a summary-loaded message, for tests.
+  @visibleForTesting
+  Msg summaryLoadedMsg({
+    required int issueNumber,
+    required String fingerprint,
+    required String summary,
+  }) =>
+      _SummaryLoadedMsg(
+        issueNumber: issueNumber,
+        fingerprint: fingerprint,
+        summary: summary,
+      );
+
+  /// Builds a summary-error message, for tests.
+  @visibleForTesting
+  Msg summaryErrorMsg({required int issueNumber}) =>
+      _SummaryErrorMsg(issueNumber: issueNumber);
+
+  /// Builds a chat-reply message, for tests.
+  @visibleForTesting
+  Msg chatReplyMsg({required ChatReply reply, required int requestId}) =>
+      _ChatReplyMsg(reply, requestId: requestId);
+
+  /// Builds a chat-error message, for tests.
+  @visibleForTesting
+  Msg chatErrorMsg({required String message, required int requestId}) =>
+      _ChatErrorMsg(message, requestId: requestId);
+
+  /// Builds a run-event message, for tests.
+  @visibleForTesting
+  Msg runEventMsg(RunEvent event) => _RunEventMsg(event);
+
   GitHubIssue? get selectedIssue =>
       issues.isEmpty ? null : issues[selectedIndex.clamp(0, issues.length - 1)];
 
@@ -651,8 +728,13 @@ final class FoundryTuiModel extends Model {
       _loadSummaryCacheCmd(),
       if (watchRuns) _watchRunsCmd(),
       ...launches,
-      if (launches.isNotEmpty)
-        tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
+      // The single periodic spinner tick source. It is scheduled exactly
+      // once here, unconditionally (not gated on any busy/loading state),
+      // so the spinner advances whenever any spinner-visible state is
+      // active. dart_tui's `every` is one-shot, so the _RunTickMsg handler
+      // re-arms it exactly once per tick; no other update() branch does,
+      // so repeated update() calls cannot stack duplicate tick chains.
+      every(spinnerFrameInterval, (_) => const _RunTickMsg()),
     ]);
   }
 
@@ -686,10 +768,7 @@ final class FoundryTuiModel extends Model {
             summaryLoadingIssues: nextLoading,
             summaryErrorIssues: nextErrors,
           ),
-          batch([
-            _summarizeIssueCmd(issue, fingerprint),
-            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
-          ]),
+          _summarizeIssueCmd(issue, fingerprint),
         );
 
       case _SummaryLoadedMsg(:final issueNumber, :final fingerprint, :final summary):
@@ -954,9 +1033,6 @@ final class FoundryTuiModel extends Model {
               ),
             );
             followUps.add(_loadHistoryCmd());
-            followUps.add(
-              tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
-            );
           } else {
             nextModel = nextModel.copyWith(
               statusLine: result.message ?? 'Queued #$retryNum.',
@@ -974,10 +1050,17 @@ final class FoundryTuiModel extends Model {
         );
 
       case _RunTickMsg():
+        // The sole spinnerTick increment. This handler also drains one
+        // queued run event per tick (its other duty). It re-arms the
+        // single `every(spinnerFrameInterval, ...)` chain exactly once,
+        // unconditionally (never gated on isBusy/chatBusy/modelsLoading/
+        // summaryLoadingIssues/activeRun), because dart_tui's `every` is
+        // one-shot: without the re-arm the spinner would stop after one
+        // frame. No other update() branch schedules a spinner tick, so
+        // repeated update() calls cannot stack duplicate tick chains.
         var nextModel = copyWith(spinnerTick: spinnerTick + 1);
         final followUps = <Cmd>[];
         final activeQueues = <String, List<RunEvent>>{};
-        var hasQueuedEvents = false;
         for (final entry in runEventQueues.entries) {
           if (entry.value.isNotEmpty) {
             final next = entry.value.removeAt(0);
@@ -985,10 +1068,7 @@ final class FoundryTuiModel extends Model {
             nextModel = updated as FoundryTuiModel;
             if (cmd != null) followUps.add(cmd);
           }
-          if (entry.value.isNotEmpty) {
-            hasQueuedEvents = true;
-            activeQueues[entry.key] = entry.value;
-          } else if (scheduler.isActive(entry.key)) {
+          if (entry.value.isNotEmpty || scheduler.isActive(entry.key)) {
             activeQueues[entry.key] = entry.value;
           }
         }
@@ -998,23 +1078,13 @@ final class FoundryTuiModel extends Model {
           final (updated, cmd) = nextModel._applyRunEvent(next);
           nextModel = updated as FoundryTuiModel;
           if (cmd != null) followUps.add(cmd);
-          if (queue.isNotEmpty) hasQueuedEvents = true;
         }
         nextModel = nextModel.copyWith(runEventQueues: activeQueues);
-        final more = nextModel.isBusy ||
-            nextModel.chatBusy ||
-            nextModel.summaryLoadingIssues.isNotEmpty ||
-            scheduler.activeCount > 0 ||
-            hasQueuedEvents;
-        if (more) {
-          followUps.add(
-            tick(
-              const Duration(milliseconds: 80),
-              (_) => const _RunTickMsg(),
-            ),
-          );
-        }
-        return (nextModel, followUps.isEmpty ? null : batch(followUps));
+        // Re-arm the single periodic spinner source exactly once,
+        // unconditionally, alongside any run-event follow-ups. This is
+        // the only place besides init() that schedules a spinner tick.
+        followUps.add(every(spinnerFrameInterval, (_) => const _RunTickMsg()));
+        return (nextModel, batch(followUps));
 
       case _ErrorMsg(:final message):
         return (
@@ -1357,9 +1427,6 @@ final class FoundryTuiModel extends Model {
               resumeFrom: pausedRun,
             ),
           );
-          followUps.add(
-            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
-          );
         }
         return (
           copyWith(
@@ -1391,16 +1458,13 @@ final class FoundryTuiModel extends Model {
           chatRequestId: nextRequestId,
           statusLine: 'Thinking...',
         ),
-        batch([
-          _sendChatCmd(
-            updatedHistory,
-            requestId: nextRequestId,
-            focusedIssue: focusedIssue,
-            focusedTriage: focusedTriage,
-            focusedRun: focusedRun,
-          ),
-          tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
-        ]),
+        _sendChatCmd(
+          updatedHistory,
+          requestId: nextRequestId,
+          focusedIssue: focusedIssue,
+          focusedTriage: focusedTriage,
+          focusedRun: focusedRun,
+        ),
       );
     }
     final edited = LineEditor.applyKey(
@@ -1977,7 +2041,6 @@ final class FoundryTuiModel extends Model {
           resumeFrom: resumeFrom,
         ),
         _loadHistoryCmd(),
-        tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
       ]),
     );
   }
@@ -2023,7 +2086,6 @@ final class FoundryTuiModel extends Model {
           cancelToken: result.cancelToken,
         ),
         _loadHistoryCmd(),
-        tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
       ]),
     );
   }
@@ -2102,9 +2164,6 @@ final class FoundryTuiModel extends Model {
         nextQueues = dispatchedQueues;
         if (launched.isNotEmpty) {
           followUps.addAll(launched);
-          followUps.add(
-            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
-          );
         }
         nextBusy = scheduler.activeCount > 0;
         followUps.add(_loadHistoryCmd());
@@ -2440,8 +2499,6 @@ final class FoundryTuiModel extends Model {
     final cmds = <Cmd>[
       if (closeCmd != null) closeCmd,
       ...launches,
-      if (launches.isNotEmpty)
-        tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
     ];
     return (
       updated.copyWith(
@@ -2871,7 +2928,7 @@ final class FoundryTuiModel extends Model {
         : '';
     final working = isBusy || chatBusy;
     final workPlain = working
-        ? '${_spinnerFrames[spinnerTick % _spinnerFrames.length]} working '
+        ? '$spinnerFrame working '
         : '';
     final workRendered = working ? _Palette.warn.render(workPlain) : '';
     final leftHeaderPlain =
@@ -3132,7 +3189,7 @@ final class FoundryTuiModel extends Model {
     final existing = existingSummaryFor(issue);
     if (existing != null) return existing;
     if (summaryLoadingIssues.contains(issue.number)) {
-      return '${_spinnerFrames[spinnerTick % _spinnerFrames.length]} Summarizing…';
+      return '$spinnerFrame Summarizing…';
     }
     if (summaryErrorIssues.contains(issue.number)) {
       return 'Summary unavailable';
@@ -3141,7 +3198,7 @@ final class FoundryTuiModel extends Model {
   }
 
   String _runStatusIcon(RunOutcome outcome) => switch (outcome) {
-        RunOutcome.running => _spinnerFrames[spinnerTick % _spinnerFrames.length],
+        RunOutcome.running => spinnerFrame,
         RunOutcome.queued => '⧗',
         RunOutcome.awaitingInput => '?',
         RunOutcome.awaitingApproval => '⏸',
@@ -3394,7 +3451,7 @@ final class FoundryTuiModel extends Model {
           )
         : chatBusy
             ? _styledPad(
-                'Agent: ${_spinnerFrames[spinnerTick % _spinnerFrames.length]} thinking...',
+                'Agent: $spinnerFrame thinking...',
                 w,
                 _Palette.warn,
               )
@@ -3585,7 +3642,7 @@ final class FoundryTuiModel extends Model {
   (String, Style) _nodeIconAndStyle(NodeStatus status) => switch (status) {
         NodeStatus.pending => ('·', _Palette.muted),
         NodeStatus.running => (
-            _spinnerFrames[spinnerTick % _spinnerFrames.length],
+            spinnerFrame,
             _Palette.warn,
           ),
         NodeStatus.passed => ('✓', _Palette.ok),
@@ -3699,7 +3756,7 @@ final class FoundryTuiModel extends Model {
         null,
         _styledPad(
           modelsLoading
-              ? '── Available Models (${_spinnerFrames[spinnerTick % _spinnerFrames.length]} loading...) ──'
+              ? '── Available Models ($spinnerFrame loading...) ──'
               : '── Available Models (${availableModels.length})  [Enter sets default · r refresh] ──',
           w,
           _Palette.sectionTitle,
