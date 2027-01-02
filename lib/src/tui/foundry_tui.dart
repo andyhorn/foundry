@@ -706,6 +706,14 @@ final class FoundryTuiModel extends Model {
     return latest;
   }
 
+  /// Footer hint for the `x` key on [run]: `x dequeue` for queued runs,
+  /// `x stop` for running runs, and no hint for other outcomes.
+  String? _xHintFor(FactoryRun? run) => switch (run?.outcome) {
+        RunOutcome.queued => 'x dequeue',
+        RunOutcome.running => 'x stop',
+        _ => null,
+      };
+
   /// Returns an immediate summary for [issue] from existing artifacts or cache,
   /// or `null` if none is available yet.
   String? existingSummaryFor(GitHubIssue issue) {
@@ -2165,10 +2173,22 @@ final class FoundryTuiModel extends Model {
 
       case 'x':
         final run = focusedRun;
-        if (run != null &&
-            (run.outcome == RunOutcome.running ||
-                run.outcome == RunOutcome.queued)) {
-          final wasQueued = run.outcome == RunOutcome.queued;
+        if (run != null && run.outcome == RunOutcome.queued) {
+          final issueNumber = run.issueNumber;
+          final dequeued = scheduler.dequeue(run.runId);
+          final refreshed = scheduler.runStore.listAll();
+          if (dequeued) {
+            return (
+              copyWith(
+                historyRuns: refreshed,
+                statusLine: 'Dequeued #$issueNumber.',
+              ),
+              null,
+            );
+          }
+          return (copyWith(historyRuns: refreshed), null);
+        }
+        if (run != null && run.outcome == RunOutcome.running) {
           final cancelledByScheduler = scheduler.cancel(run.runId);
           if (!cancelledByScheduler) {
             final isInFlight = activeRunCancelToken != null &&
@@ -2181,9 +2201,7 @@ final class FoundryTuiModel extends Model {
             engine.stopRun(run);
           }
           final stillActive = scheduler.activeCount > 0;
-          final cancelMsg = wasQueued
-              ? '✗ Removed from queue by user.'
-              : '✗ Cancelled by user.';
+          const cancelMsg = '✗ Cancelled by user.';
           return (
             copyWith(
               activeRun: activeRun?.runId == run.runId ? run : activeRun,
@@ -2197,9 +2215,7 @@ final class FoundryTuiModel extends Model {
                 cancelMsg,
                 fallback: run.logs,
               ),
-              statusLine: wasQueued
-                  ? 'Removed #${run.issueNumber} from queue.'
-                  : 'Stopped #${run.issueNumber} (${run.runId}).',
+              statusLine: 'Stopped #${run.issueNumber} (${run.runId}).',
             ),
             _loadHistoryCmd(),
           );
@@ -3378,9 +3394,9 @@ final class FoundryTuiModel extends Model {
                                 ? '?/Esc close'
                                 : showClosedRuns
                                     ? switch (selectedClosedRun?.outcome) {
-                                        RunOutcome.running ||
-                                            RunOutcome.queued =>
-                                          'x stop · w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
+                                        RunOutcome.queued ||
+                                            RunOutcome.running =>
+                                          '${_xHintFor(selectedClosedRun)} · w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
                                         RunOutcome.awaitingApproval =>
                                           'a approve · m merge · x reject · w issues · ? help',
                                         final o? when o != RunOutcome.approved =>
@@ -3389,9 +3405,9 @@ final class FoundryTuiModel extends Model {
                                           'w issues · P prune · ${showChat ? 'c hide chat' : 'c chat'} · s settings · ? help',
                                       }
                                     : switch (selectedIssueRun?.outcome) {
-                                        RunOutcome.running ||
-                                            RunOutcome.queued =>
-                                          'x stop · w runs · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
+                                        RunOutcome.queued ||
+                                            RunOutcome.running =>
+                                          '${_xHintFor(selectedIssueRun)} · w runs · ${showChat ? 'c hide chat' : 'c chat'} · ? help',
                                         RunOutcome.awaitingApproval =>
                                           'a approve · m merge · x reject · ? help',
                                         final o? when o != RunOutcome.approved =>
