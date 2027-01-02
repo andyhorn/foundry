@@ -4040,18 +4040,17 @@ final class FoundryTuiModel extends Model {
   /// Full-screen run detail view, opened with Enter on a focused run.
   ///
   /// Shows the status pill/outcome, current node, elapsed time, plan/build
-  /// counters, pipeline stepper/node checklist, progress bar, approval
-  /// summary, reason/question context, and the scrollable log tail.
+  /// counters (flush right), pipeline stepper/node checklist, progress bar,
+  /// approval summary, reason/question context, and the scrollable log tail.
   List<String> _buildRunDetailView(FactoryRun run, int w, int h) {
     final lines = <String>[];
     final pill = _runStatusPill(run);
     final nodeLabel = _runCurrentNodeLabel(run);
-    final counters = _runCountersLabel(run);
-    final meta = <String>[
+    final leftMeta = <String>[
       if (nodeLabel != null) 'node: $nodeLabel',
       'elapsed ${_runElapsedLabel(run)}',
-      if (counters != null) counters,
     ].join(' · ');
+    final counters = _runCountersLabel(run);
     lines.add(
       _styledPad(
         'RUN ${_runOutcomeTag(run.outcome).toUpperCase()} $pill · #${run.issueNumber} ${run.issueTitle} · ${run.runId}',
@@ -4059,8 +4058,16 @@ final class FoundryTuiModel extends Model {
         _runOutcomeStyle(run.outcome),
       ),
     );
-    if (meta.isNotEmpty) {
-      lines.add(_styledPad(' $meta', w, _Palette.muted));
+    if (counters != null && counters.isNotEmpty) {
+      final leftPart = leftMeta.isNotEmpty ? ' $leftMeta' : '';
+      final gap = w - leftPart.length - counters.length;
+      if (gap >= 1) {
+        lines.add(_styledPad('$leftPart${' ' * gap}$counters', w, _Palette.muted));
+      } else {
+        lines.add(_styledPad('$leftPart · $counters', w, _Palette.muted));
+      }
+    } else if (leftMeta.isNotEmpty) {
+      lines.add(_styledPad(' $leftMeta', w, _Palette.muted));
     }
     if (run.outcome == RunOutcome.failed || run.outcome == RunOutcome.held) {
       if (run.reason != null && run.reason!.isNotEmpty) {
