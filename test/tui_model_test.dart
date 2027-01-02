@@ -58,7 +58,22 @@ void main() {
   }
 
   String spinnerFrame(int tick) =>
-      const ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][tick % 10];
+      const [
+        '▁',
+        '▂',
+        '▃',
+        '▄',
+        '▅',
+        '▆',
+        '▇',
+        '█',
+        '▇',
+        '▆',
+        '▅',
+        '▄',
+        '▃',
+        '▂',
+      ][tick % 14];
 
   /// Builds a model backed by a real [RunScheduler] whose seeded [history]
   /// runs are persisted to the engine's [RunStore], so `x` handling exercises
@@ -3249,11 +3264,9 @@ void main() {
             .copyWith(selectedIndex: 0, spinnerTick: 3);
         final content = plain(model);
         // Both rows show their pill even though only #1 is selected.
-        expect(content, contains('running'));
+        expect(content, contains('${spinnerFrame(3)} running · Build'));
         expect(content, contains('✗ failed'));
         // Running row: spinner, current node, elapsed, counters.
-        expect(content, contains(spinnerFrame(3)));
-        expect(content, contains('Build'));
         expect(content, contains('1h 30m'));
         expect(content, contains('plan 2 · build 1'));
         // Failed row: reason token.
@@ -3301,10 +3314,82 @@ void main() {
         );
         final model = buildModel(history: [awaitingInput, awaitingApproval]);
         final content = plain(model);
-        expect(content, contains('? input'));
         expect(content, contains('? awaiting input'));
-        expect(content, contains('⏸ awaiting'));
+        expect(content, contains('⏸ awaiting approval'));
         expect(content, contains('PRs #42, #43'));
+      });
+
+      test('Issues list renders shared icon+label for every RunOutcome including approved',
+          () {
+        final issueList = [
+          for (var i = 1; i <= 10; i++)
+            GitHubIssue(
+              number: i,
+              title: 'Item $i',
+              body: 'Body $i',
+              state: 'OPEN',
+            ),
+        ];
+        final runs = [
+          makeRun('r1', issueNumber: 1, outcome: RunOutcome.running, currentNode: GraphNode.plan),
+          makeRun('r2', issueNumber: 2, outcome: RunOutcome.running),
+          makeRun('r3', issueNumber: 3, outcome: RunOutcome.queued),
+          makeRun('r4', issueNumber: 4, outcome: RunOutcome.awaitingInput),
+          makeRun('r5', issueNumber: 5, outcome: RunOutcome.awaitingApproval),
+          makeRun('r6', issueNumber: 6, outcome: RunOutcome.changesRequested),
+          makeRun('r7', issueNumber: 7, outcome: RunOutcome.held),
+          makeRun('r8', issueNumber: 8, outcome: RunOutcome.failed),
+          makeRun('r9', issueNumber: 9, outcome: RunOutcome.approved),
+        ];
+        final model = buildModel(issues: issueList, history: runs)
+            .copyWith(height: 36, spinnerTick: 1);
+        final content = plain(model);
+        expect(content, contains('${spinnerFrame(1)} running · Plan #1 Item 1'));
+        expect(content, contains('${spinnerFrame(1)} running #2 Item 2'));
+        expect(content, contains('⧗ queued #3 Item 3'));
+        expect(content, contains('? awaiting input #4 Item 4'));
+        expect(content, contains('⏸ awaiting approval #5 Item 5'));
+        expect(content, contains('↩ changes requested #6 Item 6'));
+        expect(content, contains('⏸ held #7 Item 7'));
+        expect(content, contains('✗ failed #8 Item 8'));
+        expect(content, contains('✓ approved #9 Item 9'));
+        // Issue #10 has no run -> no status icon before #10.
+        expect(content, contains('  #10 Item 10'));
+        // Approved run with no PR stays excluded from activeWorkstreams/runForIssue.
+        expect(model.runForIssue(9), isNull);
+        expect(model.latestRunForIssue(9)?.runId, 'r9');
+      });
+
+      test('Other Runs list renders same icon+label and preserves PR numbers',
+          () {
+        final closedRunning = makeRun(
+          runId: 'closed-run',
+          issueNumber: 50,
+          outcome: RunOutcome.running,
+          currentNode: GraphNode.verify,
+        );
+        final closedApproved = makeRun(
+          runId: 'closed-approved',
+          issueNumber: 51,
+          outcome: RunOutcome.approved,
+          prs: const [
+            PrRecord(
+              number: 88,
+              title: 'Approved PR',
+              url: 'https://example.com/pr/88',
+              headBranch: 'foundry/closed-approved',
+              baseBranch: 'main',
+            ),
+          ],
+        );
+        final model = buildModel(
+          history: [closedRunning, closedApproved],
+          prStates: const {88: 'OPEN'},
+        ).copyWith(showClosedRuns: true, spinnerTick: 2);
+        final content = plain(model);
+        expect(content, contains('${spinnerFrame(2)} running · Verify #50'));
+        expect(content, contains('✓ approved #51'));
+        expect(content, contains('PR #88'));
       });
 
       test('pill survives narrow widths', () {

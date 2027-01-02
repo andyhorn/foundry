@@ -93,7 +93,7 @@ void main() {
   String? frameOnLine(List<String> lines, String marker) {
     for (final line in lines) {
       if (line.contains(marker)) {
-        for (final frame in const ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']) {
+        for (final frame in const ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']) {
           if (line.contains(frame)) return frame;
         }
         return null;
@@ -122,16 +122,31 @@ void main() {
       );
 
   group('spinner frame mapping', () {
-    const expected = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    const expected = [
+      '▁',
+      '▂',
+      '▃',
+      '▄',
+      '▅',
+      '▆',
+      '▇',
+      '█',
+      '▇',
+      '▆',
+      '▅',
+      '▄',
+      '▃',
+      '▂',
+    ];
 
-    test('spinnerFrameForTick maps ticks 0-9 and wraps after 10', () {
+    test('spinnerFrameForTick maps ticks 0-13 and wraps after 14', () {
       for (var tick = 0; tick < expected.length; tick++) {
         expect(spinnerFrameForTick(tick), expected[tick], reason: 'tick $tick');
       }
-      expect(spinnerFrameForTick(10), '⠋');
-      expect(spinnerFrameForTick(11), '⠙');
-      expect(spinnerFrameForTick(19), '⠏');
-      expect(spinnerFrameForTick(20), '⠋');
+      expect(spinnerFrameForTick(14), '▁');
+      expect(spinnerFrameForTick(15), '▂');
+      expect(spinnerFrameForTick(27), '▂');
+      expect(spinnerFrameForTick(28), '▁');
     });
 
     test('model.spinnerFrame derives from spinnerTick via copyWith', () {
@@ -143,14 +158,14 @@ void main() {
           reason: 'tick $tick',
         );
       }
-      expect(base.copyWith(spinnerTick: 10).spinnerFrame, '⠋');
-      expect(base.copyWith(spinnerTick: 11).spinnerFrame, '⠙');
-      expect(base.copyWith(spinnerTick: 19).spinnerFrame, '⠏');
-      expect(base.copyWith(spinnerTick: 20).spinnerFrame, '⠋');
+      expect(base.copyWith(spinnerTick: 14).spinnerFrame, '▁');
+      expect(base.copyWith(spinnerTick: 15).spinnerFrame, '▂');
+      expect(base.copyWith(spinnerTick: 27).spinnerFrame, '▂');
+      expect(base.copyWith(spinnerTick: 28).spinnerFrame, '▁');
     });
 
-    test('spinnerFrameInterval is the single 80ms definition', () {
-      expect(spinnerFrameInterval, const Duration(milliseconds: 80));
+    test('spinnerFrameInterval is the single 120ms definition', () {
+      expect(spinnerFrameInterval, const Duration(milliseconds: 120));
     });
   });
 
@@ -160,7 +175,7 @@ void main() {
       final (next, cmd) = model.update(model.spinnerTickMsg());
       model = next as FoundryTuiModel;
       expect(model.spinnerTick, 5);
-      expect(model.spinnerFrame, '⠴');
+      expect(model.spinnerFrame, '▆');
       // The handler re-arms the single periodic source exactly once
       // (dart_tui's `every` is one-shot), so it must return a non-null
       // follow-up Cmd even with no queued run events.
@@ -174,7 +189,7 @@ void main() {
       // non-null on every dispatch (the re-arm), so the chain continues
       // instead of stopping after one frame.
       var model = buildModel();
-      for (var i = 1; i <= 12; i++) {
+      for (var i = 1; i <= 16; i++) {
         final (next, cmd) = model.update(model.spinnerTickMsg());
         model = next as FoundryTuiModel;
         expect(model.spinnerTick, i);
@@ -184,12 +199,12 @@ void main() {
 
     test('repeated tick dispatches each increment once', () {
       var model = buildModel();
-      for (var i = 1; i <= 12; i++) {
+      for (var i = 1; i <= 16; i++) {
         final (next, _) = model.update(model.spinnerTickMsg());
         model = next as FoundryTuiModel;
         expect(model.spinnerTick, i);
       }
-      expect(model.spinnerFrame, '⠹'); // tick 12 wraps to frame 2
+      expect(model.spinnerFrame, '▃'); // tick 16 wraps to frame 2
     });
 
     test('tick advances with only chatBusy, only modelsLoading, or only summary loading', () {
@@ -221,7 +236,7 @@ void main() {
         final (next, _) = model.update(msg);
         model = next as FoundryTuiModel;
         expect(model.spinnerTick, 3, reason: 'after $msg');
-        expect(model.spinnerFrame, '⠸');
+        expect(model.spinnerFrame, '▄');
       }
 
       // Issues navigation.
@@ -251,7 +266,7 @@ void main() {
       final (next, cmd) = model.update(WindowSizeMsg(120, 40));
       final updated = next as FoundryTuiModel;
       expect(updated.spinnerTick, 7);
-      expect(updated.spinnerFrame, '⠧');
+      expect(updated.spinnerFrame, '█');
       expect(updated.width, 120);
       expect(updated.height, 40);
       // A resize must not schedule a spinner tick (or any Cmd).
@@ -272,7 +287,7 @@ void main() {
         final (next, _) = base.update(msg);
         final updated = next as FoundryTuiModel;
         expect(updated.spinnerTick, 5, reason: 'after $msg');
-        expect(updated.spinnerFrame, '⠴');
+        expect(updated.spinnerFrame, '▆');
       }
 
       dispatch(base.modelsLoadedMsg(['model-a']));
@@ -323,7 +338,7 @@ void main() {
 
     test('repeated view() calls without a tick produce an identical frame', () {
       final model = buildModel().copyWith(
-        spinnerTick: 9,
+        spinnerTick: 13,
         isBusy: true,
         chatBusy: true,
         showChat: true,
@@ -334,8 +349,8 @@ void main() {
       final third = model.view().content;
       expect(second, first);
       expect(third, first);
-      expect(model.spinnerTick, 9);
-      expect(first, contains('⠏'));
+      expect(model.spinnerTick, 13);
+      expect(first, contains('▂'));
     });
   });
 
@@ -349,46 +364,46 @@ void main() {
         isBusy: true,
         chatBusy: true,
         summaryLoadingIssues: {1},
-        spinnerTick: 9,
+        spinnerTick: 13,
       );
 
       final lines = plainLines(model);
       // Header "working" spinner (isBusy || chatBusy).
-      expect(frameOnLine(lines, 'working'), '⠏');
+      expect(frameOnLine(lines, 'working'), '▂');
       // Chat status spinner (chatBusy).
-      expect(frameOnLine(lines, 'thinking...'), '⠏');
+      expect(frameOnLine(lines, 'thinking...'), '▂');
       // Summary caption spinner (summaryLoadingIssues).
-      expect(frameOnLine(lines, 'Summarizing…'), '⠏');
+      expect(frameOnLine(lines, 'Summarizing…'), '▂');
       // Issues-list running icon for the active run.
-      expect(frameOnLine(lines, '#1 First issue'), '⠏');
+      expect(frameOnLine(lines, '#1 First issue'), '▂');
 
       // Exactly one occurrence per spinner site, no other frames present.
       final content = lines.join('\n');
-      expect('⠏'.allMatches(content).length, 4);
-      for (final frame in const ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇']) {
+      expect('▂'.allMatches(content).length, 4);
+      for (final frame in const ['▁', '▃', '▄', '▅', '▆', '▇', '█']) {
         expect(content, isNot(contains(frame)), reason: 'frame $frame');
       }
 
       // Run-detail node spinner (NodeStatus.running) uses the same frame.
       final detailLines = plainLines(model.copyWith(runDetailRunId: run.runId));
-      expect(frameOnLine(detailLines, 'Plan'), '⠏');
+      expect(frameOnLine(detailLines, 'Plan'), '▂');
 
       // Advancing by one tick wraps every site to the first frame.
       final (next, _) = model.update(model.spinnerTickMsg());
       final advanced = next as FoundryTuiModel;
-      expect(advanced.spinnerTick, 10);
+      expect(advanced.spinnerTick, 14);
       final advancedLines = plainLines(advanced);
-      expect(frameOnLine(advancedLines, 'working'), '⠋');
-      expect(frameOnLine(advancedLines, 'thinking...'), '⠋');
-      expect(frameOnLine(advancedLines, 'Summarizing…'), '⠋');
-      expect(frameOnLine(advancedLines, '#1 First issue'), '⠋');
+      expect(frameOnLine(advancedLines, 'working'), '▁');
+      expect(frameOnLine(advancedLines, 'thinking...'), '▁');
+      expect(frameOnLine(advancedLines, 'Summarizing…'), '▁');
+      expect(frameOnLine(advancedLines, '#1 First issue'), '▁');
       final advancedContent = advancedLines.join('\n');
-      expect('⠋'.allMatches(advancedContent).length, 4);
-      expect(advancedContent, isNot(contains('⠏')));
+      expect('▁'.allMatches(advancedContent).length, 4);
+      expect(advancedContent, isNot(contains('▂')));
 
       final advancedDetailLines =
           plainLines(advanced.copyWith(runDetailRunId: run.runId));
-      expect(frameOnLine(advancedDetailLines, 'Plan'), '⠋');
+      expect(frameOnLine(advancedDetailLines, 'Plan'), '▁');
     });
 
     test('a generic 0 to 1 advance moves every site by exactly one frame', () {
@@ -403,28 +418,28 @@ void main() {
         spinnerTick: 0,
       );
       final before = plainLines(model);
-      expect(frameOnLine(before, 'working'), '⠋');
-      expect(frameOnLine(before, 'thinking...'), '⠋');
-      expect(frameOnLine(before, 'Summarizing…'), '⠋');
-      expect(frameOnLine(before, '#1 First issue'), '⠋');
+      expect(frameOnLine(before, 'working'), '▁');
+      expect(frameOnLine(before, 'thinking...'), '▁');
+      expect(frameOnLine(before, 'Summarizing…'), '▁');
+      expect(frameOnLine(before, '#1 First issue'), '▁');
       expect(
         frameOnLine(plainLines(model.copyWith(runDetailRunId: run.runId)), 'Plan'),
-        '⠋',
+        '▁',
       );
 
       final (next, _) = model.update(model.spinnerTickMsg());
       final afterModel = next as FoundryTuiModel;
       final after = plainLines(afterModel);
-      expect(frameOnLine(after, 'working'), '⠙');
-      expect(frameOnLine(after, 'thinking...'), '⠙');
-      expect(frameOnLine(after, 'Summarizing…'), '⠙');
-      expect(frameOnLine(after, '#1 First issue'), '⠙');
+      expect(frameOnLine(after, 'working'), '▂');
+      expect(frameOnLine(after, 'thinking...'), '▂');
+      expect(frameOnLine(after, 'Summarizing…'), '▂');
+      expect(frameOnLine(after, '#1 First issue'), '▂');
       expect(
         frameOnLine(
           plainLines(afterModel.copyWith(runDetailRunId: run.runId)),
           'Plan',
         ),
-        '⠙',
+        '▂',
       );
     });
 
@@ -432,16 +447,54 @@ void main() {
       final model = buildModel().copyWith(
         showSettings: true,
         modelsLoading: true,
-        spinnerTick: 9,
+        spinnerTick: 13,
       );
       final lines = plainLines(model);
-      expect(frameOnLine(lines, 'Available Models'), '⠏');
-      expect(frameOnLine(lines, 'Available Models'), spinnerFrameForTick(9));
+      expect(frameOnLine(lines, 'Available Models'), '▂');
+      expect(frameOnLine(lines, 'Available Models'), spinnerFrameForTick(13));
 
       final (next, _) = model.update(model.spinnerTickMsg());
       final advancedLines = plainLines(next as FoundryTuiModel);
-      expect(frameOnLine(advancedLines, 'Available Models'), '⠋');
-      expect(frameOnLine(advancedLines, 'Available Models'), spinnerFrameForTick(10));
+      expect(frameOnLine(advancedLines, 'Available Models'), '▁');
+      expect(frameOnLine(advancedLines, 'Available Models'), spinnerFrameForTick(14));
+    });
+  });
+
+  group('tick scheduling regression guard', () {
+    test('foundry_tui.dart only schedules _RunTickMsg in init() and _RunTickMsg handler', () {
+      final source = File('lib/src/tui/foundry_tui.dart').readAsLinesSync();
+      final codeLines = source
+          .asMap()
+          .entries
+          .where((e) => !e.value.trimLeft().startsWith('//'))
+          .toList();
+
+      // No stray tick(..., _RunTickMsg) calls anywhere.
+      final strayTicks = codeLines
+          .where(
+            (e) =>
+                e.value.contains('tick(') && e.value.contains('_RunTickMsg'),
+          )
+          .map((e) => 'L${e.key + 1}: ${e.value.trim()}')
+          .toList();
+      expect(strayTicks, isEmpty, reason: 'stray tick() calls found');
+
+      // Only init() and the _RunTickMsg handler schedule every(..., _RunTickMsg).
+      final everySchedules = codeLines
+          .where(
+            (e) =>
+                e.value.contains('every(') && e.value.contains('_RunTickMsg'),
+          )
+          .map((e) => 'L${e.key + 1}: ${e.value.trim()}')
+          .toList();
+      expect(
+        everySchedules,
+        hasLength(2),
+        reason: 'expected exactly init() and _RunTickMsg handler, got $everySchedules',
+      );
+      for (final line in everySchedules) {
+        expect(line, contains('every(spinnerFrameInterval, (_) => const _RunTickMsg())'));
+      }
     });
   });
 }

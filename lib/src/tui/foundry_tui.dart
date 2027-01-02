@@ -239,7 +239,22 @@ final class _Palette {
   );
 }
 
-const _spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const _spinnerFrames = [
+  '▁',
+  '▂',
+  '▃',
+  '▄',
+  '▅',
+  '▆',
+  '▇',
+  '█',
+  '▇',
+  '▆',
+  '▅',
+  '▄',
+  '▃',
+  '▂',
+];
 
 /// The single definition site for the spinner frame interval.
 ///
@@ -254,12 +269,10 @@ const _spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', 
 /// `update()` calls cannot stack duplicate tick chains. There is no
 /// intentional rate difference between spinner sites.
 ///
-/// The value preserves the 80 ms interval of the tick source that previously
-/// incremented `spinnerTick` (the `_RunTickMsg` chain), so the spinner speed
-/// is unchanged from before this unification.
-const Duration spinnerFrameInterval = Duration(milliseconds: 80);
+/// 120 ms per frame gives ~8.3 fps (~1.68 s per full 14-frame cycle).
+const Duration spinnerFrameInterval = Duration(milliseconds: 120);
 
-/// The spinner frame for [tick], wrapping after the 10-frame cycle.
+/// The spinner frame for [tick], wrapping after the 14-frame cycle.
 ///
 /// This is the only place `_spinnerFrames` is indexed; every render site
 /// must go through this helper (or [FoundryTuiModel.spinnerFrame]) so all
@@ -1323,7 +1336,6 @@ final class FoundryTuiModel extends Model {
           focusedTriage: focusedTriage,
           focusedRun: base.focusedRun,
         ),
-        tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
       ]),
     );
   }
@@ -1759,7 +1771,6 @@ final class FoundryTuiModel extends Model {
               focusedTriage: focusedTriage,
               focusedRun: focusedRun,
             ),
-            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
           ]),
         );
       }
@@ -2370,7 +2381,6 @@ final class FoundryTuiModel extends Model {
               parentIssueNumber: started.run.parentIssueNumber,
             ),
             _loadHistoryCmd(),
-            tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
           ]),
         );
 
@@ -2697,7 +2707,6 @@ final class FoundryTuiModel extends Model {
                   parentIssueNumber: firstStarted.run.parentIssueNumber,
                 ),
                 _loadHistoryCmd(),
-                tick(const Duration(milliseconds: 80), (_) => const _RunTickMsg()),
               ]),
             );
           }
