@@ -175,6 +175,7 @@ class FoundryConfig {
     this.prMode = PrMode.single,
     this.mergeMethod = MergeMethod.squash,
     this.worktreeRoot,
+    this.planApprovalGateEnabled = false,
   });
 
   final String? repo;
@@ -195,6 +196,11 @@ class FoundryConfig {
   final PrMode prMode;
   final MergeMethod mergeMethod;
   final String? worktreeRoot;
+
+  /// When `true`, an approved plan pauses the run at the plan-approval gate
+  /// ([RunOutcome.awaitingPlanApproval]) until `approve_plan` is called.
+  /// YAML key: `plan_approval_gate` (default `false`).
+  final bool planApprovalGateEnabled;
 
   static const String chatPromptKey = 'chat';
 
@@ -226,6 +232,7 @@ class FoundryConfig {
     PrMode? prMode,
     MergeMethod? mergeMethod,
     String? worktreeRoot,
+    bool? planApprovalGateEnabled,
   }) =>
       FoundryConfig(
         repo: repo ?? this.repo,
@@ -247,6 +254,8 @@ class FoundryConfig {
         prMode: prMode ?? this.prMode,
         mergeMethod: mergeMethod ?? this.mergeMethod,
         worktreeRoot: worktreeRoot ?? this.worktreeRoot,
+        planApprovalGateEnabled:
+            planApprovalGateEnabled ?? this.planApprovalGateEnabled,
       );
 
   /// Resolves the directory where isolated git worktrees are created.
@@ -336,7 +345,8 @@ class FoundryConfig {
       ..writeln('  os_enabled: ${defaults.notifications.osEnabled}')
       ..writeln('  bell_enabled: ${defaults.notifications.bellEnabled}')
       ..writeln('merge_method: squash')
-      ..writeln('pr_mode: ${defaults.prMode.name}');
+      ..writeln('pr_mode: ${defaults.prMode.name}')
+      ..writeln('plan_approval_gate: ${defaults.planApprovalGateEnabled}');
     return yaml.toString();
   }
 
@@ -406,6 +416,9 @@ class FoundryConfig {
       prMode: prMode,
       mergeMethod: mergeMethod,
       worktreeRoot: raw['worktree_root']?.toString(),
+      planApprovalGateEnabled: raw['plan_approval_gate'] is bool
+          ? raw['plan_approval_gate'] as bool
+          : false,
     );
   }
 

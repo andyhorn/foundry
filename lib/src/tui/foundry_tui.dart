@@ -1401,6 +1401,7 @@ final class FoundryTuiModel extends Model {
       final label = switch (outcome) {
         RunOutcome.running => 'running',
         RunOutcome.awaitingInput => 'awaiting input',
+        RunOutcome.awaitingPlanApproval => 'awaiting plan approval',
         RunOutcome.awaitingApproval => 'awaiting approval',
         _ => outcome.name,
       };
@@ -2822,6 +2823,16 @@ final class FoundryTuiModel extends Model {
               : 'Foundry #$issueNumber: $role';
           unawaited(notifier.notify(title: title, body: message));
         }
+      case WaitStateChangedEvent(:final waitState):
+        if (isViewedRun) {
+          nextStatus = waitState == WaitState.mergePaused
+              ? 'Merge paused for run ${event.runId}.'
+              : 'Merge resumed for run ${event.runId}.';
+        }
+      case ReworkBackEdgeEvent(:final toNode, :final feedback):
+        if (isViewedRun) {
+          nextStatus = 'Changes requested: reworking at ${toNode.label} — $feedback';
+        }
       case RunFinishedEvent(:final run):
         scheduler.markFinished(event.runId);
         if (isViewedRun) {
@@ -3989,6 +4000,7 @@ final class FoundryTuiModel extends Model {
         RunOutcome.running => spinnerFrame,
         RunOutcome.queued => '⧗',
         RunOutcome.awaitingInput => '?',
+        RunOutcome.awaitingPlanApproval => '⏸',
         RunOutcome.awaitingApproval => '⏸',
         RunOutcome.changesRequested => '↩',
         RunOutcome.held => '⏸',
@@ -4000,6 +4012,7 @@ final class FoundryTuiModel extends Model {
         RunOutcome.running => 'running',
         RunOutcome.queued => 'queued',
         RunOutcome.awaitingInput => 'awaiting input',
+        RunOutcome.awaitingPlanApproval => 'awaiting plan approval',
         RunOutcome.awaitingApproval => 'awaiting approval',
         RunOutcome.changesRequested => 'changes requested',
         RunOutcome.held => 'held',
@@ -4011,6 +4024,7 @@ final class FoundryTuiModel extends Model {
         RunOutcome.running => _Palette.warn,
         RunOutcome.queued => _Palette.muted,
         RunOutcome.awaitingInput => _Palette.warn,
+        RunOutcome.awaitingPlanApproval => _Palette.accent,
         RunOutcome.awaitingApproval => _Palette.accent,
         RunOutcome.changesRequested ||
         RunOutcome.held ||

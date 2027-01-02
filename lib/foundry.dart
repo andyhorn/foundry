@@ -4,6 +4,7 @@ export 'src/cli/foundry_cli.dart';
 export 'src/config/foundry_config.dart';
 export 'src/engine/agent_graph.dart';
 export 'src/engine/agent_role.dart';
+export 'src/engine/engine_commands.dart';
 export 'src/engine/factory_chat_agent.dart';
 export 'src/engine/issue_summary_cache.dart';
 export 'src/engine/repo_instructions.dart';

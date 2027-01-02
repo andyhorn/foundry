@@ -105,11 +105,12 @@ abstract final class WorkstreamBoard {
         RunOutcome.running => 0,
         RunOutcome.queued => 1,
         RunOutcome.awaitingInput => 2,
-        RunOutcome.awaitingApproval => 3,
-        RunOutcome.changesRequested => 4,
-        RunOutcome.held => 5,
-        RunOutcome.failed => 6,
-        RunOutcome.approved => 7,
+        RunOutcome.awaitingPlanApproval => 3,
+        RunOutcome.awaitingApproval => 4,
+        RunOutcome.changesRequested => 5,
+        RunOutcome.held => 6,
+        RunOutcome.failed => 7,
+        RunOutcome.approved => 8,
       };
 
   /// Categorizes stale persisted runs eligible for manual bulk pruning.

@@ -16,6 +16,7 @@ import '../tools/human_messaging_tools.dart';
 import '../tools/workspace_tools.dart';
 import 'agent_role.dart';
 import 'chat_store.dart';
+import 'engine_commands.dart';
 import 'repo_instructions.dart';
 import 'run_store.dart';
 
@@ -207,11 +208,19 @@ class AgentGraphEngine {
         run.outcome == RunOutcome.approved) {
       return false;
     }
-    if (run.outcome == RunOutcome.awaitingInput) {
+    if (run.outcome == RunOutcome.awaitingInput ||
+        run.outcome == RunOutcome.awaitingPlanApproval) {
       return true;
     }
     return run.issueBrief != null;
   }
+
+  /// Whether [run]'s plan counts as approved for resume purposes: the
+  /// persisted [FactoryRun.planApproved] flag, or the legacy derivation
+  /// (a `planReview` node that already passed).
+  static bool _planApprovedForResume(FactoryRun run) =>
+      run.planApproved ||
+      run.nodeStatuses[GraphNode.planReview] == NodeStatus.passed;
 
   /// Determines the earliest safe node to resume [run] from based on its
   /// persisted artifacts and whether its worktree still exists.
@@ -220,11 +229,29 @@ class AgentGraphEngine {
     required bool worktreeExists,
   }) {
     final node = run.currentNode;
+    if (run.outcome == RunOutcome.awaitingPlanApproval) {
+      return GraphNode.planReview;
+    }
     if (run.outcome == RunOutcome.awaitingInput && node != null) {
       return node;
     }
     final hasBrief = run.issueBrief != null;
     final hasPlan = run.plan != null;
+    if (_planApprovedForResume(run) && hasPlan) {
+      // Plan already approved: skip plan/planReview entirely and resume at
+      // the current build/verify/codeReview/openPr/prReview node (or build),
+      // regardless of whether the worktree still exists.
+      if (node == GraphNode.prReview && run.prs.isNotEmpty) {
+        return GraphNode.prReview;
+      }
+      if (node == GraphNode.openPr ||
+          node == GraphNode.codeReview ||
+          node == GraphNode.verify ||
+          node == GraphNode.build) {
+        return node!;
+      }
+      return GraphNode.build;
+    }
     if (node == GraphNode.prReview && hasBrief && hasPlan && run.prs.isNotEmpty) {
       return GraphNode.prReview;
     }
@@ -259,6 +286,7 @@ class AgentGraphEngine {
     void Function(RunEvent event)? onEvent,
     RunCancelToken? cancelToken,
     FactoryRun? resumeFrom,
+    GraphNode? resumeAtOverride,
   }) async {
     if (!dryRun) {
       final verifyIssue = config.validateVerify();
@@ -277,17 +305,19 @@ class AgentGraphEngine {
             (resumeFrom.worktreePath.isNotEmpty &&
                 Directory(resumeFrom.worktreePath).existsSync()));
     final resuming = resumeFrom != null &&
-        (canResume(resumeFrom) ||
+        (resumeAtOverride != null ||
+            canResume(resumeFrom) ||
             (resumeFrom.outcome == RunOutcome.queued &&
                 (resumeFrom.issueBrief != null ||
                     resumeFrom.answeredQuestions.isNotEmpty)));
-    final resumeAt = resuming
-        ? (resumeFrom.outcome == RunOutcome.queued &&
-                resumeFrom.answeredQuestions.isNotEmpty &&
-                resumeFrom.currentNode != null
-            ? resumeFrom.currentNode!
-            : determineResumeNode(resumeFrom, worktreeExists: worktreeExists))
-        : GraphNode.issueReview;
+    final resumeAt = resumeAtOverride ??
+        (resuming
+            ? (resumeFrom.outcome == RunOutcome.queued &&
+                    resumeFrom.answeredQuestions.isNotEmpty &&
+                    resumeFrom.currentNode != null
+                ? resumeFrom.currentNode!
+                : determineResumeNode(resumeFrom, worktreeExists: worktreeExists))
+            : GraphNode.issueReview);
 
     final String resolvedRunId;
     final String wtPath;
@@ -346,6 +376,9 @@ class AgentGraphEngine {
         stackId: stackId ?? resumeFrom.stackId,
         parentRunId: parentRunId ?? resumeFrom.parentRunId,
         parentIssueNumber: parentIssueNumber ?? resumeFrom.parentIssueNumber,
+        mergePaused: resumeFrom.mergePaused,
+        planApproved: _planApprovedForResume(resumeFrom),
+        reworkHistory: List<ReworkRecord>.from(resumeFrom.reworkHistory),
       );
     } else {
       resolvedRunId = runId ?? _generateRunId(issue.number);
@@ -449,8 +482,21 @@ class AgentGraphEngine {
 
       // 2. Plan <-> Plan Review loop
       PlanSpec? plan = run.plan;
-      var planApproved =
-          resumeAt.index > GraphNode.planReview.index && plan != null;
+      var planApproved = run.planApproved && plan != null;
+      if (resuming &&
+          resumeFrom.outcome == RunOutcome.awaitingPlanApproval &&
+          config.planApprovalGateEnabled) {
+        // Direct resume from the plan-approval gate with the gate still
+        // enabled: re-pause immediately without regenerating the plan.
+        run.currentNode = GraphNode.planReview;
+        run.nodeStatuses[GraphNode.planReview] = NodeStatus.waiting;
+        return _finish(
+          run,
+          RunOutcome.awaitingPlanApproval,
+          'plan-approval-gate',
+          emit,
+        );
+      }
       if (!planApproved) {
         List<String> planFeedback = const [];
         for (var i = 1; i <= config.maxPlanLoops; i++) {
@@ -486,7 +532,24 @@ class AgentGraphEngine {
           );
           run.reviews.add(verdict);
           if (verdict.approved) {
+            if (config.planApprovalGateEnabled) {
+              // Pause at the plan-approval gate: persist the plan, mark
+              // planReview waiting (not passed), and do not set
+              // planApproved — only approvePlan does that.
+              finishNode(
+                GraphNode.planReview,
+                NodeStatus.waiting,
+                'Plan approved by reviewer; awaiting human approval: ${verdict.summary}',
+              );
+              return _finish(
+                run,
+                RunOutcome.awaitingPlanApproval,
+                'plan-approval-gate',
+                emit,
+              );
+            }
             planApproved = true;
+            run.planApproved = true;
             finishNode(GraphNode.planReview, NodeStatus.passed, verdict.summary);
             break;
           }
@@ -1370,9 +1433,74 @@ class AgentGraphEngine {
   ) {
     run.outcome = outcome;
     run.reason = reason;
-    run.completedAt = DateTime.now();
+    if (outcome == RunOutcome.awaitingPlanApproval) {
+      // Paused at the plan-approval gate: not completed, still at planReview.
+      run.completedAt = null;
+      run.currentNode = GraphNode.planReview;
+      run.nodeStatuses[GraphNode.planReview] = NodeStatus.waiting;
+    } else {
+      run.completedAt = DateTime.now();
+    }
     _persistSafe(run);
     emit(RunFinishedEvent(runId: run.runId, run: run));
+    return run;
+  }
+
+  /// Approves the plan of a run paused at the plan-approval gate.
+  ///
+  /// This is a synchronous state transition only; it does not execute the
+  /// build. On success the run is marked [RunOutcome.held] at
+  /// [GraphNode.build] with `planApproved` set, ready for a resume.
+  ///
+  /// Throws [EngineCommandError] with precedence `not_found` >
+  /// `gate_disabled` > `invalid_state` (any outcome other than
+  /// [RunOutcome.awaitingPlanApproval], including queued/running/terminal
+  /// and already-approved runs). Invalid calls leave persisted JSON
+  /// unchanged.
+  FactoryRun approvePlan(
+    String runId, {
+    void Function(RunEvent event)? onEvent,
+  }) {
+    final run = runStore.load(runId);
+    if (run == null) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.notFound,
+        runId: runId,
+      );
+    }
+    if (!config.planApprovalGateEnabled) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.gateDisabled,
+        runId: runId,
+        currentState: run.outcome.name,
+      );
+    }
+    if (run.outcome != RunOutcome.awaitingPlanApproval) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.invalidState,
+        runId: runId,
+        currentState: run.outcome.name,
+      );
+    }
+    run.planApproved = true;
+    run.nodeStatuses[GraphNode.planReview] = NodeStatus.passed;
+    run.currentNode = GraphNode.build;
+    run.outcome = RunOutcome.held;
+    run.reason = 'plan-approved';
+    run.completedAt = null;
+    run.log('✓ Plan approved by human.');
+    // Sync command: persist unconditionally (unlike _persistSafe, which
+    // suppresses writes in dryRun) so the transition survives reload.
+    runStore.save(run);
+    onEvent?.call(
+      NodeCompletedEvent(
+        runId: run.runId,
+        node: GraphNode.planReview,
+        status: NodeStatus.passed,
+        message: 'Plan approved by human.',
+      ),
+    );
+    onEvent?.call(LogEvent(runId: run.runId, message: '✓ Plan approved by human.'));
     return run;
   }
 
@@ -1477,6 +1605,59 @@ class AgentGraphEngine {
   /// the child PR's base branch to [run.baseBranch] and rebases the child branch.
   ///
   /// Throws [StateError] if [run] is not currently [RunOutcome.awaitingApproval].
+  /// Pauses or resumes merging at the merge gate for [runId].
+  ///
+  /// Succeeds only before/at the merge gate: the run must be
+  /// [RunOutcome.awaitingApproval] or [RunOutcome.held] with at least one
+  /// PR. A repeated call with the same [paused] value is an idempotent
+  /// no-op (no save, no event). Otherwise the flag is persisted and a
+  /// [WaitStateChangedEvent] is emitted (`merge_paused` on pause, `none`
+  /// on resume).
+  ///
+  /// Throws [EngineCommandError] with precedence `not_found` >
+  /// `invalid_state`; invalid calls leave persisted JSON unchanged.
+  FactoryRun pauseMerge(
+    String runId,
+    bool paused, {
+    void Function(RunEvent event)? onEvent,
+  }) {
+    final run = runStore.load(runId);
+    if (run == null) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.notFound,
+        runId: runId,
+      );
+    }
+    final atMergeGate = (run.outcome == RunOutcome.awaitingApproval ||
+            run.outcome == RunOutcome.held) &&
+        run.prs.isNotEmpty;
+    if (!atMergeGate) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.invalidState,
+        runId: runId,
+        currentState: run.outcome.name,
+      );
+    }
+    if (run.mergePaused == paused) {
+      return run;
+    }
+    final previous = run.mergePaused
+        ? WaitState.mergePaused
+        : WaitState.none;
+    run.mergePaused = paused;
+    run.log(paused ? '⏸ Merge paused.' : '▶ Merge resumed.');
+    // Sync command: persist unconditionally (see approvePlan).
+    runStore.save(run);
+    onEvent?.call(
+      WaitStateChangedEvent(
+        runId: run.runId,
+        waitState: paused ? WaitState.mergePaused : WaitState.none,
+        previousWaitState: previous,
+      ),
+    );
+    return run;
+  }
+
   Future<void> approveRun(
     FactoryRun run, {
     bool merge = false,
@@ -1488,6 +1669,18 @@ class AgentGraphEngine {
       throw StateError(
         'Run ${run.runId} is ${run.outcome.name}, not awaitingApproval.',
       );
+    }
+    if (merge) {
+      // The persisted snapshot is the source of truth for the merge pause:
+      // a stale in-memory object must not bypass a persisted pause.
+      final reloaded = runStore.load(run.runId);
+      if (reloaded?.mergePaused ?? run.mergePaused) {
+        throw EngineCommandError(
+          code: EngineCommandErrorCode.mergePaused,
+          runId: run.runId,
+          currentState: reloaded?.outcome.name ?? run.outcome.name,
+        );
+      }
     }
     if (merge && run.prs.isNotEmpty) {
       for (final pr in run.prs) {
@@ -1533,6 +1726,19 @@ class AgentGraphEngine {
       return [anyRunInStack];
     }
     final ordered = stackRuns(stackId);
+    // Pre-scan every target run from the store before merging any PR, so a
+    // paused member blocks the whole stack with no merges performed.
+    for (final member in ordered) {
+      if (member.outcome == RunOutcome.approved) continue;
+      final reloaded = runStore.load(member.runId);
+      if (reloaded?.mergePaused ?? member.mergePaused) {
+        throw EngineCommandError(
+          code: EngineCommandErrorCode.mergePaused,
+          runId: member.runId,
+          currentState: reloaded?.outcome.name ?? member.outcome.name,
+        );
+      }
+    }
     final merged = <FactoryRun>[];
     for (final member in ordered) {
       if (member.outcome == RunOutcome.approved) continue;
@@ -1598,6 +1804,171 @@ class AgentGraphEngine {
         // Best-effort cleanup; do not block starting the new run.
       }
     }
+  }
+
+  /// Requests changes on a paused run, sending it back along a rework
+  /// back-edge.
+  ///
+  /// Requires non-empty [feedback] and a paused/awaiting state
+  /// ([RunOutcome.awaitingApproval], [RunOutcome.held],
+  /// [RunOutcome.awaitingInput], or [RunOutcome.awaitingPlanApproval]).
+  /// The run becomes [RunOutcome.held] at [GraphNode.plan] when the plan is
+  /// not yet approved, or at [GraphNode.build] otherwise; node statuses
+  /// from the target onward are reset to pending while upstream passed
+  /// artifacts (issue brief, and plan when re-building) are preserved. A
+  /// [ReworkRecord] is appended to `reworkHistory` and a
+  /// [ReworkBackEdgeEvent] is emitted — no `NodeCompletedEvent` passed is
+  /// emitted for the target or downstream nodes.
+  ///
+  /// Throws [EngineCommandError] with precedence `not_found` >
+  /// `invalid_state` > `empty_feedback`; invalid calls leave persisted
+  /// JSON unchanged.
+  FactoryRun requestChanges(
+    String runId,
+    String feedback, {
+    void Function(RunEvent event)? onEvent,
+  }) {
+    final run = runStore.load(runId);
+    if (run == null) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.notFound,
+        runId: runId,
+      );
+    }
+    const allowed = {
+      RunOutcome.awaitingApproval,
+      RunOutcome.held,
+      RunOutcome.awaitingInput,
+      RunOutcome.awaitingPlanApproval,
+    };
+    if (!allowed.contains(run.outcome)) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.invalidState,
+        runId: runId,
+        currentState: run.outcome.name,
+      );
+    }
+    final trimmed = feedback.trim();
+    if (trimmed.isEmpty) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.emptyFeedback,
+        runId: runId,
+        currentState: run.outcome.name,
+      );
+    }
+    final fromNode = run.currentNode;
+    final target = run.planApproved ? GraphNode.build : GraphNode.plan;
+    for (final node in GraphNode.values) {
+      if (node.index >= target.index) {
+        run.nodeStatuses[node] = NodeStatus.pending;
+      }
+    }
+    run.currentNode = target;
+    run.outcome = RunOutcome.held;
+    run.reason = 'changes-requested';
+    run.completedAt = null;
+    run.reworkHistory.add(
+      ReworkRecord(
+        fromNode: fromNode,
+        toNode: target,
+        feedback: trimmed,
+        requestedAt: DateTime.now(),
+      ),
+    );
+    run.log('↩ Changes requested: $trimmed');
+    // Sync command: persist unconditionally (see approvePlan).
+    runStore.save(run);
+    onEvent?.call(
+      ReworkBackEdgeEvent(
+        runId: run.runId,
+        fromNode: fromNode,
+        toNode: target,
+        feedback: trimmed,
+      ),
+    );
+    return run;
+  }
+
+  /// Retries a single [stage] of a persisted resumable run (the
+  /// `retry_stage` command).
+  ///
+  /// Succeeds only for a persisted [RunOutcome.held] or
+  /// [RunOutcome.failed] run whose target stage is the failed or current
+  /// stage. The run is resumed via the existing [run] path with
+  /// `resumeAtOverride` forced to [stage], so passed upstream nodes are
+  /// not re-run and persisted artifacts (issue brief, plan, reviews,
+  /// verify results, PRs, logs, loop counts, `mergePaused`,
+  /// `planApproved`, and rework history) are preserved.
+  ///
+  /// This method does not reserve [RunScheduler] slots; scheduler
+  /// callers should use `enqueue(resumeFrom:)` instead.
+  ///
+  /// Throws [EngineCommandError] with precedence `not_found` >
+  /// `invalid_state` (outcome not held/failed) > `invalid_stage`
+  /// (passed, pending, skipped, or future stage); invalid calls leave
+  /// persisted JSON unchanged.
+  Future<FactoryRun> retryStage(
+    String runId,
+    GraphNode stage, {
+    required GitHubIssue issue,
+    String? repo,
+    void Function(RunEvent event)? onEvent,
+    RunCancelToken? cancelToken,
+  }) async {
+    final loaded = runStore.load(runId);
+    if (loaded == null) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.notFound,
+        runId: runId,
+      );
+    }
+    if (loaded.outcome != RunOutcome.held &&
+        loaded.outcome != RunOutcome.failed) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.invalidState,
+        runId: runId,
+        currentState: loaded.outcome.name,
+      );
+    }
+    final status = loaded.nodeStatuses[stage] ?? NodeStatus.pending;
+    final current = loaded.currentNode;
+    final isFailed = status == NodeStatus.failed;
+    final isCurrentFailedOrWaiting =
+        current == stage &&
+            (status == NodeStatus.failed ||
+                status == NodeStatus.running ||
+                status == NodeStatus.waiting);
+    final notFuture = current == null || stage.index <= current.index;
+    if (!isFailed && !isCurrentFailedOrWaiting) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.invalidStage,
+        runId: runId,
+        currentState: loaded.outcome.name,
+      );
+    }
+    if (!notFuture) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.invalidStage,
+        runId: runId,
+        currentState: loaded.outcome.name,
+      );
+    }
+    // Force the requested stage: run() honors resumeAtOverride over
+    // determineResumeNode, and its reconstruction keeps every node before
+    // the stage at its persisted status. Demote a running/waiting stage
+    // to failed so the forced resume treats it as the failed step.
+    loaded.currentNode = stage;
+    if (status == NodeStatus.running || status == NodeStatus.waiting) {
+      loaded.nodeStatuses[stage] = NodeStatus.failed;
+    }
+    return run(
+      issue,
+      repo: repo,
+      onEvent: onEvent,
+      cancelToken: cancelToken,
+      resumeFrom: loaded,
+      resumeAtOverride: stage,
+    );
   }
 
   /// Marks a run awaiting approval as requesting changes.

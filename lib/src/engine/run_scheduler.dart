@@ -3,6 +3,7 @@ import 'package:meta/meta.dart';
 import '../models/factory_state.dart';
 import '../models/issue.dart';
 import 'agent_graph.dart';
+import 'engine_commands.dart';
 import 'run_store.dart';
 
 /// Status of an attempt to enqueue or start a factory run.
@@ -303,6 +304,9 @@ class RunScheduler {
         parentRunId: parentRunId ?? resumeFrom.parentRunId,
         parentIssueNumber: parentIssueNumber ?? resumeFrom.parentIssueNumber,
         queueOrder: appendOrder,
+        mergePaused: resumeFrom.mergePaused,
+        planApproved: resumeFrom.planApproved,
+        reworkHistory: List<ReworkRecord>.from(resumeFrom.reworkHistory),
       );
       run.log('⏳ Queued for resume.');
     } else {
@@ -363,6 +367,55 @@ class RunScheduler {
           ? 'Queued #${issue.number} (waiting for #${run.parentIssueNumber} PR).'
           : 'Queued #${issue.number} (position $pos).',
     );
+  }
+
+  /// Starts or queues exactly one run for [issue] (the `start_ticket`
+  /// command).
+  ///
+  /// Delegates to [enqueue]. A duplicate — an existing queued or running
+  /// run for the issue, whether persisted or only held in memory as an
+  /// active slot — is a typed [EngineCommandError] with code
+  /// [EngineCommandErrorCode.duplicate] (carrying the existing run's id,
+  /// its outcome name as `currentState`, and the issue number) thrown
+  /// before any mutation, so no second [FactoryRun] file is created and no
+  /// scheduler slot leaks. On success the [EnqueueResult] from [enqueue]
+  /// is returned unchanged (`started` or `queued`).
+  EnqueueResult startTicket(GitHubIssue issue, {String? repo}) {
+    if (isIssueActiveOrQueued(issue.number)) {
+      final existing = runStore.listAll().firstWhere(
+        (r) =>
+            r.issueNumber == issue.number &&
+            (r.outcome == RunOutcome.running ||
+                r.outcome == RunOutcome.queued),
+        orElse: () => FactoryRun(
+          runId: 'active-issue-${issue.number}',
+          repo: repo ?? engine.config.repo ?? '',
+          issueNumber: issue.number,
+          issueTitle: issue.title,
+          branch: '',
+          baseBranch: 'main',
+          worktreePath: '',
+          startedAt: DateTime.now(),
+          outcome: RunOutcome.running,
+        ),
+      );
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.duplicate,
+        runId: existing.runId,
+        currentState: existing.outcome.name,
+        issueNumber: issue.number,
+      );
+    }
+    final result = enqueue(issue, repo: repo);
+    if (result.isDuplicate) {
+      throw EngineCommandError(
+        code: EngineCommandErrorCode.duplicate,
+        runId: result.run.runId,
+        currentState: result.run.outcome.name,
+        issueNumber: issue.number,
+      );
+    }
+    return result;
   }
 
   /// Reserves slots for eligible queued runs in FIFO order up to [maxConcurrency].
@@ -442,6 +495,9 @@ class RunScheduler {
         snapshot.logCount != run.logs.length ||
         snapshot.hasIssueBrief != (run.issueBrief != null) ||
         snapshot.hasPlan != (run.plan != null) ||
+        snapshot.mergePaused != run.mergePaused ||
+        snapshot.planApproved != run.planApproved ||
+        snapshot.reworkHistoryLength != run.reworkHistory.length ||
         !_nodeStatusesEqual(snapshot.nodeStatuses, run.nodeStatuses)) {
       return false;
     }
@@ -551,6 +607,10 @@ class RunScheduler {
         stackId: run.stackId,
         parentRunId: run.parentRunId,
         parentIssueNumber: run.parentIssueNumber,
+        queueOrder: run.queueOrder,
+        mergePaused: run.mergePaused,
+        planApproved: run.planApproved,
+        reworkHistory: List<ReworkRecord>.from(run.reworkHistory),
       );
 
   String _generateStackId(int rootIssueNumber) {
@@ -589,6 +649,9 @@ class _ReservationSnapshot {
     required this.logCount,
     required this.hasIssueBrief,
     required this.hasPlan,
+    required this.mergePaused,
+    required this.planApproved,
+    required this.reworkHistoryLength,
   });
 
   factory _ReservationSnapshot.fromRun(FactoryRun run) => _ReservationSnapshot(
@@ -601,6 +664,9 @@ class _ReservationSnapshot {
         logCount: run.logs.length,
         hasIssueBrief: run.issueBrief != null,
         hasPlan: run.plan != null,
+        mergePaused: run.mergePaused,
+        planApproved: run.planApproved,
+        reworkHistoryLength: run.reworkHistory.length,
       );
 
   final GraphNode? currentNode;
@@ -610,4 +676,7 @@ class _ReservationSnapshot {
   final int logCount;
   final bool hasIssueBrief;
   final bool hasPlan;
+  final bool mergePaused;
+  final bool planApproved;
+  final int reworkHistoryLength;
 }

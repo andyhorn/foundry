@@ -36,6 +36,51 @@ enum RunOutcome {
   changesRequested,
   held,
   failed,
+  awaitingPlanApproval,
+}
+
+/// A single human-requested rework back-edge recorded by `request_changes`.
+///
+/// [fromNode] is the run's `currentNode` at the moment the request was made
+/// and may be `null` (e.g. a held run stopped by the user). It is serialized
+/// as `null` and never defaulted on load.
+class ReworkRecord {
+  const ReworkRecord({
+    this.fromNode,
+    required this.toNode,
+    required this.feedback,
+    required this.requestedAt,
+  });
+
+  final GraphNode? fromNode;
+  final GraphNode toNode;
+  final String feedback;
+  final DateTime requestedAt;
+
+  factory ReworkRecord.fromJson(Map<String, Object?> json) {
+    final fromName = json['fromNode']?.toString();
+    return ReworkRecord(
+      fromNode: fromName == null
+          ? null
+          : GraphNode.values
+              .where((n) => n.name == fromName)
+              .firstOrNull,
+      toNode: GraphNode.values
+              .where((n) => n.name == json['toNode']?.toString())
+              .firstOrNull ??
+          GraphNode.build,
+      feedback: (json['feedback'] ?? '').toString(),
+      requestedAt: DateTime.tryParse((json['requestedAt'] ?? '').toString()) ??
+          DateTime.now(),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'fromNode': fromNode?.name,
+        'toNode': toNode.name,
+        'feedback': feedback,
+        'requestedAt': requestedAt.toIso8601String(),
+      };
 }
 
 /// A blocking question posed by an agent via `ask_human`.
@@ -359,8 +404,12 @@ class FactoryRun {
     this.parentRunId,
     this.parentIssueNumber,
     this.queueOrder,
+    this.mergePaused = false,
+    this.planApproved = false,
+    List<ReworkRecord>? reworkHistory,
   })  : nodeStatuses = nodeStatuses ??
             {for (final n in GraphNode.values) n: NodeStatus.pending},
+        reworkHistory = reworkHistory ?? [],
         answeredQuestions = answeredQuestions ?? [],
         verifyResults = verifyResults ?? [],
         guardHits = guardHits ?? [],
@@ -405,6 +454,23 @@ class FactoryRun {
   /// [compareQueueOrder]). Only meaningful while the run is queued.
   int? queueOrder;
 
+  /// Whether merging is paused at the merge gate (see `pause_merge`).
+  ///
+  /// While `true`, merge entry points refuse with a `merge_paused` error.
+  /// Legacy JSON lacking the field loads as `false`.
+  bool mergePaused;
+
+  /// Whether the plan has been approved (by the plan-approval gate via
+  /// `approve_plan`, or by an LLM approval when the gate is disabled).
+  ///
+  /// Legacy JSON lacking the field loads as `false`; resume derives approval
+  /// for legacy runs whose `planReview` node already passed.
+  bool planApproved;
+
+  /// Human-requested rework back-edges recorded by `request_changes`,
+  /// oldest first. Legacy JSON lacking the field loads as an empty list.
+  final List<ReworkRecord> reworkHistory;
+
   void log(String message) {
     final ts = DateTime.now().toIso8601String().substring(11, 19);
     logs.add('[$ts] $message');
@@ -444,6 +510,9 @@ class FactoryRun {
         'parentRunId': parentRunId,
         'parentIssueNumber': parentIssueNumber,
         'queueOrder': queueOrder,
+        'mergePaused': mergePaused,
+        'planApproved': planApproved,
+        'reworkHistory': reworkHistory.map((r) => r.toJson()).toList(),
       };
 
   factory FactoryRun.fromJson(Map<String, Object?> json) {
@@ -514,6 +583,9 @@ class FactoryRun {
       parentRunId: json['parentRunId']?.toString(),
       parentIssueNumber: (json['parentIssueNumber'] as num?)?.toInt(),
       queueOrder: _parseQueueOrder(json['queueOrder']),
+      mergePaused: json['mergePaused'] == true,
+      planApproved: json['planApproved'] == true,
+      reworkHistory: _listOf(json['reworkHistory'], ReworkRecord.fromJson),
     );
   }
 }

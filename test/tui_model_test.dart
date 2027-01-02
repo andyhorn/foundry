@@ -4449,6 +4449,7 @@ class _ThrowingEngine extends AgentGraphEngine {
     void Function(RunEvent event)? onEvent,
     RunCancelToken? cancelToken,
     FactoryRun? resumeFrom,
+    GraphNode? resumeAtOverride,
   }) async {
     throw StateError('Cannot start run: verify not configured.');
   }
