@@ -98,6 +98,9 @@ abstract class GitHubClient {
     String method = 'squash',
     bool deleteBranch = false,
   });
+
+  /// Maps PR number to GitHub PR state (`OPEN`, `CLOSED`, or `MERGED`).
+  Future<Map<int, String>> listPullRequestStates({String? repo});
 }
 
 /// GitHub client backed by the local `gh` CLI.
@@ -204,10 +207,97 @@ class GhCliGitHubClient implements GitHubClient {
     final res = await _gh(args);
     final decoded = jsonDecode(res.stdout.toString());
     if (decoded is! List) return const [];
-    return decoded
+    final issues = decoded
         .whereType<Map<Object?, Object?>>()
         .map((m) => GitHubIssue.fromJson(m.cast<String, Object?>()))
         .toList();
+    if (issues.isEmpty) return issues;
+    final parentNumbers = await _fetchParentNumbers(
+      repo: repo,
+      state: state,
+      limit: limit,
+    );
+    if (parentNumbers.isEmpty) return issues;
+    return [
+      for (final issue in issues)
+        parentNumbers.containsKey(issue.number) && issue.parentNumber == null
+            ? GitHubIssue(
+                number: issue.number,
+                title: issue.title,
+                body: issue.body,
+                state: issue.state,
+                labels: issue.labels,
+                author: issue.author,
+                url: issue.url,
+                updatedAt: issue.updatedAt,
+                parentNumber: parentNumbers[issue.number],
+              )
+            : issue,
+    ];
+  }
+
+  /// Fetches native GitHub sub-issue parent links via GraphQL.
+  ///
+  /// Fails gracefully to an empty map when GraphQL/sub-issues are unavailable.
+  Future<Map<int, int>> _fetchParentNumbers({
+    String? repo,
+    required String state,
+    required int limit,
+  }) async {
+    try {
+      final repoName = (repo != null && repo.isNotEmpty) ? repo : await currentRepo();
+      final parts = repoName.split('/');
+      if (parts.length != 2 || parts[0].isEmpty || parts[1].isEmpty) {
+        return const {};
+      }
+      final statesLiteral = switch (state.toLowerCase()) {
+        'closed' => '[CLOSED]',
+        'all' => '[OPEN, CLOSED]',
+        _ => '[OPEN]',
+      };
+      final cappedLimit = limit.clamp(1, 100);
+      final query =
+          'query(\$owner: String!, \$name: String!, \$limit: Int!) {'
+          ' repository(owner: \$owner, name: \$name) {'
+          ' issues(states: $statesLiteral, first: \$limit, orderBy: {field: UPDATED_AT, direction: DESC}) {'
+          ' nodes { number parent { number } }'
+          ' }'
+          ' }'
+          '}';
+      final res = await _gh([
+        'api',
+        'graphql',
+        '-f',
+        'query=$query',
+        '-f',
+        'owner=${parts[0]}',
+        '-f',
+        'name=${parts[1]}',
+        '-F',
+        'limit=$cappedLimit',
+      ]);
+      final decoded = jsonDecode(res.stdout.toString());
+      if (decoded is! Map) return const {};
+      final data = decoded['data'];
+      final repository = data is Map ? data['repository'] : null;
+      final issuesConn = repository is Map ? repository['issues'] : null;
+      final nodes = issuesConn is Map ? issuesConn['nodes'] : null;
+      if (nodes is! List) return const {};
+      final parents = <int, int>{};
+      for (final node in nodes) {
+        if (node is! Map) continue;
+        final number = (node['number'] as num?)?.toInt();
+        final parent = node['parent'];
+        final parentNum =
+            parent is Map ? (parent['number'] as num?)?.toInt() : null;
+        if (number != null && parentNum != null) {
+          parents[number] = parentNum;
+        }
+      }
+      return parents;
+    } catch (_) {
+      return const {};
+    }
   }
 
   @override
@@ -436,6 +526,34 @@ class GhCliGitHubClient implements GitHubClient {
     ]);
   }
 
+  @override
+  Future<Map<int, String>> listPullRequestStates({String? repo}) async {
+    final res = await _gh([
+      'pr',
+      'list',
+      '--state',
+      'all',
+      '--limit',
+      '100',
+      '--json',
+      'number,state',
+      if (repo != null && repo.isNotEmpty) ...['--repo', repo],
+    ]);
+    final raw = jsonDecode(res.stdout.toString());
+    if (raw is! List) return const {};
+    final states = <int, String>{};
+    for (final item in raw) {
+      if (item is Map) {
+        final number = (item['number'] as num?)?.toInt();
+        final state = item['state']?.toString().toUpperCase();
+        if (number != null && state != null && state.isNotEmpty) {
+          states[number] = state;
+        }
+      }
+    }
+    return states;
+  }
+
   Future<ProcessResult> _gh(List<String> args) async {
     final res = await Process.run(
       'gh',
@@ -500,6 +618,7 @@ class MockGitHubClient implements GitHubClient {
   final List<PrRecord> openedPrs = [];
   final List<(int, String)> prComments = [];
   final List<int> mergedPrs = [];
+  final Map<int, String> prStates = {};
 
   final List<CreatedRepo> createdRepos = [];
 
@@ -654,6 +773,7 @@ class MockGitHubClient implements GitHubClient {
       baseBranch: baseBranch,
     );
     openedPrs.add(pr);
+    prStates[pr.number] = 'OPEN';
     return pr;
   }
 
@@ -689,7 +809,12 @@ class MockGitHubClient implements GitHubClient {
     bool deleteBranch = false,
   }) async {
     mergedPrs.add(number);
+    prStates[number] = 'MERGED';
   }
+
+  @override
+  Future<Map<int, String>> listPullRequestStates({String? repo}) async =>
+      Map<int, String>.from(prStates);
 }
 
 class GitHubException implements Exception {

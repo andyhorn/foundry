@@ -23,6 +23,7 @@ export 'src/tools/git_policy.dart';
 export 'src/tools/guarded_paths.dart';
 export 'src/tools/workspace_tools.dart';
 export 'src/tui/foundry_tui.dart';
+export 'src/tui/issue_tree.dart';
 export 'src/tui/line_editor.dart';
 export 'src/tui/settings_state.dart';
 export 'src/tui/workstream_board.dart';

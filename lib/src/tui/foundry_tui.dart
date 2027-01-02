@@ -19,6 +19,7 @@ import '../models/agent_chat.dart';
 import '../models/events.dart';
 import '../models/factory_state.dart';
 import '../models/issue.dart';
+import 'issue_tree.dart';
 import 'line_editor.dart';
 import 'settings_state.dart';
 import 'workstream_board.dart';
@@ -61,6 +62,11 @@ final class _IssuesLoadedMsg extends Msg {
 final class _HistoryLoadedMsg extends Msg {
   const _HistoryLoadedMsg(this.runs);
   final List<FactoryRun> runs;
+}
+
+final class _PrStatesLoadedMsg extends Msg {
+  const _PrStatesLoadedMsg(this.states);
+  final Map<int, String> states;
 }
 
 final class _RunsDirChangedMsg extends Msg {
@@ -322,6 +328,8 @@ final class FoundryTuiModel extends Model {
     this.width = 104,
     this.height = 32,
     this.leftPaneRatio = 0.67,
+    this.issuesListRatio = 0.55,
+    this.prStates = const {},
     this.chatPaneRatio = 0.60,
     this.watchRuns = false,
     this.watchCancel,
@@ -399,6 +407,8 @@ final class FoundryTuiModel extends Model {
   final int width;
   final int height;
   final double leftPaneRatio;
+  final double issuesListRatio;
+  final Map<int, String> prStates;
   final double chatPaneRatio;
   final bool watchRuns;
   final Future<void>? watchCancel;
@@ -469,6 +479,8 @@ final class FoundryTuiModel extends Model {
     int? width,
     int? height,
     double? leftPaneRatio,
+    double? issuesListRatio,
+    Map<int, String>? prStates,
     double? chatPaneRatio,
     bool? watchRuns,
     Future<void>? watchCancel,
@@ -542,6 +554,8 @@ final class FoundryTuiModel extends Model {
         width: width ?? this.width,
         height: height ?? this.height,
         leftPaneRatio: leftPaneRatio ?? this.leftPaneRatio,
+        issuesListRatio: issuesListRatio ?? this.issuesListRatio,
+        prStates: prStates ?? this.prStates,
         chatPaneRatio: chatPaneRatio ?? this.chatPaneRatio,
         watchRuns: watchRuns ?? this.watchRuns,
         watchCancel: watchCancel ?? this.watchCancel,
@@ -606,8 +620,16 @@ final class FoundryTuiModel extends Model {
   @visibleForTesting
   Msg runEventMsg(RunEvent event) => _RunEventMsg(event);
 
-  GitHubIssue? get selectedIssue =>
-      issues.isEmpty ? null : issues[selectedIndex.clamp(0, issues.length - 1)];
+  /// Issues projected into a parent/child tree for display and navigation.
+  List<IssueTreeNode> get issueTreeNodes => IssueTree.build(issues);
+
+  IssueTreeNode? get selectedIssueNode {
+    final nodes = issueTreeNodes;
+    if (nodes.isEmpty) return null;
+    return nodes[selectedIndex.clamp(0, nodes.length - 1)];
+  }
+
+  GitHubIssue? get selectedIssue => selectedIssueNode?.issue;
 
   /// Non-approved runs shown in the Chat tab's right-side Workstreams pane.
   ///
@@ -617,6 +639,7 @@ final class FoundryTuiModel extends Model {
   List<FactoryRun> get activeWorkstreams => WorkstreamBoard.project(
         historyRuns: historyRuns,
         activeRun: activeRun,
+        prStates: prStates,
       );
 
   /// Number of runs currently awaiting human input (`ask_human`).
@@ -680,6 +703,7 @@ final class FoundryTuiModel extends Model {
         issueNumber,
         historyRuns: historyRuns,
         activeRun: activeRun,
+        prStates: prStates,
       );
 
   /// Non-approved runs for closed/unlisted issues (not present in [issues]).
@@ -785,6 +809,7 @@ final class FoundryTuiModel extends Model {
     return batch([
       _loadIssuesCmd(),
       _loadHistoryCmd(),
+      _loadPrStatesCmd(),
       _loadSummaryCacheCmd(),
       if (watchRuns) _watchRunsCmd(),
       ...launches,
@@ -910,6 +935,9 @@ final class FoundryTuiModel extends Model {
           null,
         );
 
+      case _PrStatesLoadedMsg(:final states):
+        return (copyWith(prStates: states), null);
+
       case _RunsDirChangedMsg():
         return (
           this,
@@ -1000,9 +1028,14 @@ final class FoundryTuiModel extends Model {
         return _applyRunEvent(event);
 
       case _MergeDoneMsg(:final run):
+        final nextPrStates = {
+          ...prStates,
+          for (final pr in run.prs) pr.number: 'MERGED',
+        };
         return (
           copyWith(
             clearActiveRun: activeRun?.runId == run.runId,
+            prStates: nextPrStates,
             isBusy: false,
             liveLogs: [...liveLogs, '✓ Approved & merged run ${run.runId}.'],
             runLogs: _appendRunLog(
@@ -1012,7 +1045,7 @@ final class FoundryTuiModel extends Model {
             ),
             statusLine: 'Approved & merged #${run.issueNumber} (${run.runId}).',
           ),
-          batch([_loadHistoryCmd(), _loadIssuesCmd()]),
+          batch([_loadHistoryCmd(), _loadIssuesCmd(), _loadPrStatesCmd()]),
         );
 
       case ChatReplyMsg(:final reply, :final requestId):
@@ -1608,6 +1641,12 @@ final class FoundryTuiModel extends Model {
     if (key == 'alt+shift+right' || key == 'shift+alt+right') {
       return (_resizePanes(0.04), null);
     }
+    if (key == 'ctrl+shift+up' || key == 'shift+ctrl+up') {
+      return (_resizeIssuesPanes(-0.04), null);
+    }
+    if (key == 'ctrl+shift+down' || key == 'shift+ctrl+down') {
+      return (_resizeIssuesPanes(0.04), null);
+    }
     if (key == 'tab' || key == 'shift+tab' || _isFocusIssuesChord(key)) {
       return (
         copyWith(
@@ -1844,6 +1883,12 @@ final class FoundryTuiModel extends Model {
 
       case 'alt+shift+right' || 'shift+alt+right':
         return (_resizePanes(0.04), null);
+
+      case 'ctrl+shift+up' || 'shift+ctrl+up':
+        return (_resizeIssuesPanes(-0.04), null);
+
+      case 'ctrl+shift+down' || 'shift+ctrl+down':
+        return (_resizeIssuesPanes(0.04), null);
 
       case 'c':
         if (showChat) {
@@ -2154,7 +2199,7 @@ final class FoundryTuiModel extends Model {
         if (isBusy) return (this, null);
         return (
           copyWith(isBusy: true, statusLine: 'Refreshing issues & history...'),
-          batch([_loadIssuesCmd(), _loadHistoryCmd()]),
+          batch([_loadIssuesCmd(), _loadHistoryCmd(), _loadPrStatesCmd()]),
         );
 
       case 't':
@@ -2377,8 +2422,14 @@ final class FoundryTuiModel extends Model {
           return (copyWith(historyRuns: refreshed), null);
         }
         if (run != null && run.outcome == RunOutcome.running) {
+          final isLegacyActive =
+              activeRun?.runId == run.runId && activeRunCancelToken != null;
+          if (isLegacyActive) {
+            activeRunCancelToken!.cancel();
+            engine.stopRun(run);
+          }
           final cancelledByScheduler = scheduler.cancel(run.runId);
-          if (!cancelledByScheduler) {
+          if (!isLegacyActive && !cancelledByScheduler) {
             return (
               copyWith(
                 statusLine:
@@ -3289,6 +3340,13 @@ final class FoundryTuiModel extends Model {
     );
   }
 
+  FoundryTuiModel _resizeIssuesPanes(double delta) {
+    if (showClosedRuns || runDetailRunId != null) return this;
+    return copyWith(
+      issuesListRatio: (issuesListRatio + delta).clamp(0.20, 0.80),
+    );
+  }
+
   (FoundryTuiModel, Cmd?) _maybeScheduleSummary() {
     final issue = selectedIssue;
     if (issue == null) return (this, null);
@@ -3347,6 +3405,16 @@ final class FoundryTuiModel extends Model {
           return _HistoryLoadedMsg(engine.runStore.listAll());
         } catch (_) {
           return const _HistoryLoadedMsg([]);
+        }
+      };
+
+  Cmd _loadPrStatesCmd() => () async {
+        try {
+          final targetRepo = resolvedRepo.isNotEmpty ? resolvedRepo : repo;
+          final states = await github.listPullRequestStates(repo: targetRepo);
+          return _PrStatesLoadedMsg(states);
+        } catch (_) {
+          return const _PrStatesLoadedMsg({});
         }
       };
 
@@ -3826,7 +3894,8 @@ final class FoundryTuiModel extends Model {
       _styledPad('ISSUES (${issues.length})', w, _Palette.sectionTitle),
       ''.padRight(w),
     ];
-    if (issues.isEmpty) {
+    final nodes = issueTreeNodes;
+    if (nodes.isEmpty) {
       lines.add(
         _styledPad(
           isBusy ? '  Loading...' : '  No open issues. Press n to create one.',
@@ -3837,16 +3906,32 @@ final class FoundryTuiModel extends Model {
       return lines;
     }
     final unreadByIssue = engine.chatStore.unreadCounts();
-    for (var i = 0; i < issues.length && lines.length < h; i++) {
-      final issue = issues[i];
-      final isSelected = i == selectedIndex;
+    final bodyH = (h - lines.length).clamp(0, h);
+    if (bodyH == 0) return lines;
+    final clampedIdx = selectedIndex.clamp(0, nodes.length - 1);
+    final selectedNode = nodes[clampedIdx];
+    final selectedCaption = _summaryCaptionFor(selectedNode.issue);
+    final captionIndent = '    ${'   ' * selectedNode.depth}';
+    final selectedCaptionLines = selectedCaption == null
+        ? const <String>[]
+        : _wrap(selectedCaption, (w - captionIndent.length).clamp(12, w))
+            .take(2)
+            .toList();
+    final selectedHeight = (1 + selectedCaptionLines.length).clamp(1, bodyH);
+    final otherRows = bodyH - selectedHeight;
+    final start = (clampedIdx - otherRows).clamp(0, clampedIdx);
+    for (var i = start; i < nodes.length && lines.length < h; i++) {
+      final node = nodes[i];
+      final issue = node.issue;
+      final isSelected = i == clampedIdx;
       final cursor = isSelected ? '▸ ' : '  ';
       final run = runForIssue(issue.number);
       final unread = unreadByIssue[issue.number] ?? 0;
       final unreadTag = unread > 0 ? ' [💬$unread]' : '';
       final triage = triageResults[issue.number];
       final triageTag = triage != null ? ' [${triage.decision.name}]' : '';
-      final identity = '#${issue.number} ${issue.title}$unreadTag$triageTag';
+      final identity =
+          '${node.treePrefix}#${issue.number} ${issue.title}$unreadTag$triageTag';
       final text = _runRowText(
         cursor: cursor,
         identity: identity,
@@ -3861,13 +3946,9 @@ final class FoundryTuiModel extends Model {
                 : _pad(text, w),
       );
       if (isSelected && lines.length < h) {
-        final caption = _summaryCaptionFor(issue);
-        if (caption != null) {
-          final captionLines = _wrap(caption, (w - 4).clamp(12, w)).take(2);
-          for (final captionLine in captionLines) {
-            if (lines.length >= h) break;
-            lines.add(_styledPad('    $captionLine', w, _Palette.muted));
-          }
+        for (final captionLine in selectedCaptionLines) {
+          if (lines.length >= h) break;
+          lines.add(_styledPad('$captionIndent$captionLine', w, _Palette.muted));
         }
       }
     }
@@ -4003,7 +4084,7 @@ final class FoundryTuiModel extends Model {
   }
 
   List<String> _buildIssuesListAndDetail(int w, int h) {
-    final listH = (h * 0.55).floor().clamp(3, h);
+    final listH = (h * issuesListRatio).floor().clamp(3, (h - 2).clamp(3, h));
     final lines = _buildIssuesList(w, listH);
     while (lines.length < listH) {
       lines.add(''.padRight(w));
@@ -4016,16 +4097,22 @@ final class FoundryTuiModel extends Model {
 
   List<String> _buildIssueDetail(int w, int h) {
     final lines = <String>[];
-    final issue = selectedIssue;
+    final node = selectedIssueNode;
+    final issue = node?.issue;
     if (issue == null) {
       lines.add(_styledPad('No issue selected.', w, _Palette.muted));
       return lines;
     }
+    final parentNumber = node?.parentNumber;
+    final metaParts = <String>[
+      if (parentNumber != null) 'Parent: #$parentNumber',
+      'Labels: ${issue.labels.isEmpty ? '(none)' : issue.labels.join(', ')}',
+    ];
     lines
       ..add(_styledPad('#${issue.number}: ${issue.title}', w, _Palette.accent))
       ..add(
         _styledPad(
-          'Labels: ${issue.labels.isEmpty ? '(none)' : issue.labels.join(', ')}',
+          metaParts.join('  ·  '),
           w,
           _Palette.muted,
         ),

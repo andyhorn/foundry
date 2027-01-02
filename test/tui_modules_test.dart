@@ -209,6 +209,65 @@ void main() {
       expect(WorkstreamBoard.forIssue(2, historyRuns: runs), isNull);
       expect(WorkstreamBoard.forIssue(99, historyRuns: runs), isNull);
     });
+
+    test('keeps approved runs until all PRs are closed or merged', () {
+      final approvedOpenPr = FactoryRun(
+        runId: 'approved-open',
+        repo: 'example/demo',
+        issueNumber: 10,
+        issueTitle: 'Open PR',
+        branch: 'foundry/10',
+        baseBranch: 'main',
+        worktreePath: '/tmp/10',
+        startedAt: DateTime(2026, 1, 1),
+        outcome: RunOutcome.approved,
+        prs: const [
+          PrRecord(
+            number: 101,
+            title: 'PR 101',
+            url: 'https://github.com/example/demo/pull/101',
+            headBranch: 'foundry/10',
+            baseBranch: 'main',
+          ),
+        ],
+      );
+      final approvedClosedPr = FactoryRun(
+        runId: 'approved-closed',
+        repo: 'example/demo',
+        issueNumber: 11,
+        issueTitle: 'Closed PR',
+        branch: 'foundry/11',
+        baseBranch: 'main',
+        worktreePath: '/tmp/11',
+        startedAt: DateTime(2026, 1, 2),
+        outcome: RunOutcome.approved,
+        prs: const [
+          PrRecord(
+            number: 102,
+            title: 'PR 102',
+            url: 'https://github.com/example/demo/pull/102',
+            headBranch: 'foundry/11',
+            baseBranch: 'main',
+          ),
+        ],
+      );
+      final runs = [approvedOpenPr, approvedClosedPr];
+
+      expect(
+        WorkstreamBoard.project(
+          historyRuns: runs,
+          prStates: const {101: 'OPEN', 102: 'CLOSED'},
+        ).map((r) => r.runId).toList(),
+        ['approved-open'],
+      );
+      expect(
+        WorkstreamBoard.project(
+          historyRuns: runs,
+          prStates: const {101: 'MERGED', 102: 'CLOSED'},
+        ),
+        isEmpty,
+      );
+    });
   });
 
   group('SettingsLayout', () {
@@ -227,6 +286,109 @@ void main() {
       expect(layout.modelAt(layout.modelStart + 1), 'model-b');
       expect(layout.moveIndex(0, -1), 0);
       expect(layout.moveIndex(layout.rowCount - 1, 5), layout.rowCount - 1);
+    });
+  });
+
+  group('IssueTree', () {
+    GitHubIssue makeIssue(
+      int number, {
+      String title = '',
+      String body = '',
+      int? parentNumber,
+    }) =>
+        GitHubIssue(
+          number: number,
+          title: title.isEmpty ? 'Issue $number' : title,
+          body: body,
+          state: 'OPEN',
+          parentNumber: parentNumber,
+        );
+
+    test('nests children from explicit parentNumber and preserves sibling order',
+        () {
+      final issues = [
+        makeIssue(2, title: 'Child A', parentNumber: 10),
+        makeIssue(1, title: 'Standalone'),
+        makeIssue(3, title: 'Child B', parentNumber: 10),
+        makeIssue(10, title: 'Parent'),
+      ];
+
+      final nodes = IssueTree.build(issues);
+      expect(nodes.map((n) => n.issue.number).toList(), [1, 10, 2, 3]);
+      expect(nodes.map((n) => n.depth).toList(), [0, 0, 1, 1]);
+      expect(nodes[1].childCount, 2);
+      expect(nodes[2].treePrefix, '├─ ');
+      expect(nodes[3].treePrefix, '└─ ');
+    });
+
+    test('detects parent declarations in child body and ignores Blocked by', () {
+      final issues = [
+        makeIssue(20, title: 'Epic'),
+        makeIssue(21, title: 'Subtask 1', body: 'Parent: #20\nDetails...'),
+        makeIssue(22, title: 'Subtask 2', body: 'Part of #20\nBlocked by: #21'),
+        makeIssue(23, title: 'Peer', body: 'Blocked by: #20\nNot a child.'),
+      ];
+
+      final links = IssueTree.detectParentLinks(issues);
+      expect(links, {21: 20, 22: 20});
+
+      final nodes = IssueTree.build(issues);
+      expect(nodes.map((n) => n.issue.number).toList(), [20, 21, 22, 23]);
+      expect(nodes[1].parentNumber, 20);
+      expect(nodes[2].parentNumber, 20);
+      expect(nodes[3].parentNumber, isNull);
+    });
+
+    test('detects children from parent task lists and Sub-issues section', () {
+      final issues = [
+        makeIssue(
+          30,
+          title: 'Tracking issue',
+          body: '''
+Overview
+- [ ] #31
+- [x] Fix bug (#32)
+
+## Sub-issues
+- #33
+
+## Dependencies
+- [ ] #34
+- #35
+''',
+        ),
+        makeIssue(31),
+        makeIssue(32),
+        makeIssue(33),
+        makeIssue(34),
+        makeIssue(35),
+      ];
+
+      final links = IssueTree.detectParentLinks(issues);
+      expect(links, {31: 30, 32: 30, 33: 30});
+    });
+
+    test('handles multi-level nesting and breaks cycles without dropping issues',
+        () {
+      final nested = [
+        makeIssue(1, title: 'Root'),
+        makeIssue(2, title: 'Child A', parentNumber: 1),
+        makeIssue(3, title: 'Grandchild A1', parentNumber: 2),
+        makeIssue(4, title: 'Child B', parentNumber: 1),
+      ];
+      final nodes = IssueTree.build(nested);
+      expect(nodes.map((n) => n.issue.number).toList(), [1, 2, 3, 4]);
+      expect(nodes[1].treePrefix, '├─ ');
+      expect(nodes[2].treePrefix, '│  └─ ');
+      expect(nodes[3].treePrefix, '└─ ');
+
+      final cyclic = [
+        makeIssue(50, body: 'Parent: #51'),
+        makeIssue(51, body: 'Parent: #50'),
+      ];
+      final cyclicNodes = IssueTree.build(cyclic);
+      expect(cyclicNodes.map((n) => n.issue.number).toSet(), {50, 51});
+      expect(cyclicNodes.length, 2);
     });
   });
 }

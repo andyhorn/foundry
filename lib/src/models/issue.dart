@@ -9,6 +9,7 @@ class GitHubIssue {
     this.author = '',
     this.url = '',
     this.updatedAt,
+    this.parentNumber,
   });
 
   final int number;
@@ -19,6 +20,7 @@ class GitHubIssue {
   final String author;
   final String url;
   final DateTime? updatedAt;
+  final int? parentNumber;
 
   factory GitHubIssue.fromJson(Map<String, Object?> json) {
     final rawLabels = json['labels'];
@@ -37,6 +39,9 @@ class GitHubIssue {
         ? (authorObj['login'] ?? '').toString()
         : (authorObj ?? '').toString();
     final updatedRaw = json['updatedAt']?.toString();
+    final parentObj = json['parent'];
+    final parentNumber = (json['parentNumber'] as num?)?.toInt() ??
+        (parentObj is Map ? (parentObj['number'] as num?)?.toInt() : null);
     return GitHubIssue(
       number: (json['number'] as num?)?.toInt() ?? 0,
       title: (json['title'] ?? '').toString(),
@@ -46,6 +51,7 @@ class GitHubIssue {
       author: author,
       url: (json['url'] ?? '').toString(),
       updatedAt: updatedRaw != null ? DateTime.tryParse(updatedRaw) : null,
+      parentNumber: parentNumber,
     );
   }
 
@@ -58,6 +64,7 @@ class GitHubIssue {
         'author': author,
         'url': url,
         'updatedAt': updatedAt?.toIso8601String(),
+        if (parentNumber != null) 'parentNumber': parentNumber,
       };
 }
 

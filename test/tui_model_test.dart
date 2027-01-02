@@ -577,6 +577,144 @@ void main() {
       expect(cleanModel.statusLine, contains('No stale runs'));
     });
 
+    test('resizes Issues and Details panes with ctrl+shift+up and ctrl+shift+down', () {
+      var model = buildModel(activeView: TuiView.issues).copyWith(
+        showChat: false,
+        height: 30,
+      );
+      final initial = model.issuesListRatio;
+
+      int dividerRow(FoundryTuiModel m) {
+        final lines = m.view().content.split('\n');
+        return lines.indexWhere((line) => line.contains('──────────'), 2);
+      }
+
+      final initialDivider = dividerRow(model);
+
+      // Move divider up (smaller Issues list, larger Details pane).
+      final (smaller, _) = model.update(
+        KeyPressMsg(TeaKey(code: KeyCode.up, modifiers: {KeyMod.ctrl, KeyMod.shift})),
+      );
+      model = smaller as FoundryTuiModel;
+      expect(model.issuesListRatio, lessThan(initial));
+
+      // Move divider down several times to verify ratio grows and divider moves down.
+      for (var i = 0; i < 4; i++) {
+        final (larger, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.down, modifiers: {KeyMod.ctrl, KeyMod.shift})),
+        );
+        model = larger as FoundryTuiModel;
+      }
+      expect(model.issuesListRatio, greaterThan(initial));
+      expect(dividerRow(model), greaterThan(initialDivider));
+
+      // Clamps at bounds.
+      for (var i = 0; i < 30; i++) {
+        final (m, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.up, modifiers: {KeyMod.ctrl, KeyMod.shift})),
+        );
+        model = m as FoundryTuiModel;
+      }
+      expect(model.issuesListRatio, closeTo(0.20, 0.001));
+
+      for (var i = 0; i < 30; i++) {
+        final (m, _) = model.update(
+          KeyPressMsg(TeaKey(code: KeyCode.down, modifiers: {KeyMod.ctrl, KeyMod.shift})),
+        );
+        model = m as FoundryTuiModel;
+      }
+      expect(model.issuesListRatio, closeTo(0.80, 0.001));
+    });
+
+    test('Issues list scrolls viewport to keep cursor and summary visible', () {
+      final manyIssues = List.generate(
+        20,
+        (i) => GitHubIssue(
+          number: i + 1,
+          title: 'Issue item ${i + 1}',
+          body: 'Body ${i + 1}',
+          state: 'OPEN',
+        ),
+      );
+      final model = buildModel(
+        issues: manyIssues,
+        activeView: TuiView.issues,
+      ).copyWith(
+        showChat: false,
+        width: 100,
+        height: 20,
+        selectedIndex: 18,
+      );
+      final view = model.view().content;
+      expect(view, contains('ISSUES (20)'));
+      expect(view, contains('▸ #19 Issue item 19'));
+      expect(view, isNot(contains('  #1 Issue item 1')));
+
+      final summaryIssue = manyIssues[18];
+      final withSummary = model.copyWith(
+        issueSummaries: {
+          summaryIssue.number: CachedIssueSummary(
+            fingerprint: IssueSummaryCache.fingerprintFor(summaryIssue),
+            summary: 'Short summary caption for nineteen',
+            updatedAt: DateTime.utc(2027),
+          ),
+        },
+      );
+      final summaryView = withSummary.view().content;
+      expect(summaryView, contains('▸ #19 Issue item 19'));
+      expect(summaryView, contains('Short summary caption for nineteen'));
+    });
+
+    test('Issues list nests detected child issues and navigates in tree order',
+        () {
+      final nestedIssues = [
+        const GitHubIssue(
+          number: 10,
+          title: 'Parent epic',
+          body: '- [ ] #12\n- [ ] #11',
+          state: 'OPEN',
+        ),
+        const GitHubIssue(
+          number: 11,
+          title: 'Second listed child',
+          body: 'Parent: #10',
+          state: 'OPEN',
+        ),
+        const GitHubIssue(
+          number: 20,
+          title: 'Standalone issue',
+          body: 'Independent work',
+          state: 'OPEN',
+        ),
+        const GitHubIssue(
+          number: 12,
+          title: 'Child declared via body',
+          body: 'Part of #10',
+          state: 'OPEN',
+        ),
+      ];
+
+      final model = buildModel(
+        issues: nestedIssues,
+        activeView: TuiView.issues,
+      );
+
+      final rendered = model.view().content;
+      expect(rendered, contains('├─ #11 Second listed child'));
+      expect(rendered, contains('└─ #12 Child declared via body'));
+      expect(rendered, contains('#20 Standalone issue'));
+
+      // Navigating down moves from #10 -> #11 -> #12 -> #20 (tree order).
+      expect(model.selectedIssue?.number, 10);
+      final (m1, _) = model.update(charKey('j'));
+      expect((m1 as FoundryTuiModel).selectedIssue?.number, 11);
+      expect(m1.view().content, contains('Parent: #10'));
+      final (m2, _) = m1.update(charKey('j'));
+      expect((m2 as FoundryTuiModel).selectedIssue?.number, 12);
+      final (m3, _) = m2.update(charKey('j'));
+      expect((m3 as FoundryTuiModel).selectedIssue?.number, 20);
+    });
+
     test('approves, merges, and renders an awaitingApproval run', () {
       final run = FactoryRun(
         runId: 'issue-1-run',

@@ -76,6 +76,7 @@ dart run bin/foundry.dart -C /path/to/repo tui
 - `w`: Toggle closed/unlisted runs list
 - `K` (`Shift+K`): Move selected queued run up in the queue
 - `P` (`Shift+P`): Bulk-prune stale runs (approved, superseded, closed-issue) & clean worktrees/branches (with `y/N` confirmation)
+- `Ctrl+Shift+↑` / `Ctrl+Shift+↓`: Resize Issues & Details panes
 
 **Agent Chat (Right 1/3 Pane):**
 - `c`: Toggle the **Agent Chat** pane (hides it when visible; shows and focuses it when hidden; preserves history & in-flight replies)
@@ -87,7 +88,7 @@ dart run bin/foundry.dart -C /path/to/repo tui
 - `Esc`: Cancel generation, unfocus, and close the **Agent Chat** pane
 
 **General:**
-- `R` (`Shift+R`): Refresh issues & runs
+- `R` (`Shift+R`): Refresh issues, runs & PR states
 - `Opt/Alt+Shift+←` / `Opt/Alt+Shift+→`: Resize left/right panes (when chat is visible)
 - `s`: Open Settings (provider, model, URL, timeout)
 - `?`: Toggle full keybindings help pane

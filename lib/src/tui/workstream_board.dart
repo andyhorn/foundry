@@ -3,11 +3,26 @@ import '../models/factory_state.dart';
 /// Projects raw run history and an optional live run into the deduplicated,
 /// priority-sorted list displayed in the Workstreams pane.
 abstract final class WorkstreamBoard {
-  /// Non-approved runs, deduplicated by `issueNumber` (keeping only the latest
-  /// run per issue, with [activeRun] winning ties or pending placeholders).
+  /// Returns `true` when [run] has at least one PR that is not known to be
+  /// closed or merged.
+  static bool hasOpenPr(
+    FactoryRun run, {
+    Map<int, String> prStates = const {},
+  }) {
+    if (run.prs.isEmpty) return false;
+    return run.prs.any((pr) {
+      final state = prStates[pr.number]?.toUpperCase();
+      return state != 'CLOSED' && state != 'MERGED';
+    });
+  }
+
+  /// Active runs, plus approved runs whose PR is still open, deduplicated by
+  /// `issueNumber` (keeping only the latest run per issue, with [activeRun]
+  /// winning ties or pending placeholders).
   static List<FactoryRun> project({
     required List<FactoryRun> historyRuns,
     FactoryRun? activeRun,
+    Map<int, String> prStates = const {},
   }) {
     final latestByIssue = <int, FactoryRun>{};
     for (final run in historyRuns) {
@@ -26,7 +41,11 @@ abstract final class WorkstreamBoard {
       }
     }
     return latestByIssue.values
-        .where((run) => run.outcome != RunOutcome.approved)
+        .where(
+          (run) =>
+              run.outcome != RunOutcome.approved ||
+              hasOpenPr(run, prStates: prStates),
+        )
         .toList()
       ..sort((a, b) {
         final rank = outcomeRank(a.outcome).compareTo(outcomeRank(b.outcome));
@@ -38,16 +57,18 @@ abstract final class WorkstreamBoard {
       });
   }
 
-  /// Returns the latest non-approved run for [issueNumber], or `null` if the
-  /// issue has no active/non-terminal run (including approved runs).
+  /// Returns the latest visible run for [issueNumber], or `null` if the
+  /// issue has no active/open-PR run.
   static FactoryRun? forIssue(
     int issueNumber, {
     required List<FactoryRun> historyRuns,
     FactoryRun? activeRun,
+    Map<int, String> prStates = const {},
   }) {
     final workstreams = project(
       historyRuns: historyRuns,
       activeRun: activeRun,
+      prStates: prStates,
     );
     for (final run in workstreams) {
       if (run.issueNumber == issueNumber) return run;
